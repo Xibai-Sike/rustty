@@ -46,6 +46,9 @@ vi.mock("../../../lsp/lspSessionManager", () => ({
   lspSessionManager: {
     acquire: acquireMock,
     workspacePathForUri: resolveUriMock,
+    // The stopped state has its own hook tests; nothing here is stopped.
+    subscribeSessions: () => () => {},
+    isStoppedForDocument: () => false,
   },
 }));
 

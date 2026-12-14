@@ -14,6 +14,9 @@
 //!     frame, sent before any child output is forwarded;
 //!   - `{"type":"error","code":"unknown_preset"|"invalid_path"|"spawn_failed",
 //!     "message":"..."}` — then the socket closes;
+//!   - `{"type":"log","stream":"stderr","text":"<bounded chunk>"}` — child
+//!     stderr forwarded while the session lives (best-effort: chunks are
+//!     dropped when the client is slow, never delaying JSON-RPC);
 //!   - `{"type":"exit","code":<number|null>,"signal":<number|null>,
 //!     "stderr":"<bounded tail>"}` — after the child exits, then closes;
 //! - or bare JSON-RPC messages (always `"jsonrpc":"2.0"`), one complete
@@ -53,6 +56,11 @@ pub(super) const CLOSE_POLICY_VIOLATION: u16 = 1008;
 /// Bounded queue between the stdout pump and the socket: backpressure instead
 /// of unbounded buffering when the client is slow (design Risks).
 pub(super) const STDOUT_CHANNEL_CAPACITY: usize = 64;
+
+/// Bounded queue for stderr `log` frames. Logs are best-effort: the pump uses
+/// `try_send`, so a full queue drops log chunks instead of stalling the drain
+/// or competing with JSON-RPC for backpressure (design D5 / Risks).
+pub(super) const LOG_CHANNEL_CAPACITY: usize = 16;
 
 /// The `/ws/lsp` query. Only these two fields are read; unknown query
 /// parameters are ignored by serde, so a client cannot smuggle a command line
@@ -174,13 +182,16 @@ pub(crate) async fn handle(
     }
 
     // 6. Stdio pumps. stdout forwards complete messages as text; stderr is
-    //    reduced to the bounded tail the exit frame carries.
+    //    forwarded as bounded `log` frames and reduced to the bounded tail the
+    //    exit frame carries.
     let (stdout_tx, mut stdout_rx) = mpsc::channel::<String>(STDOUT_CHANNEL_CAPACITY);
     let stdout_task = tokio::spawn(bridge::pump_stdout(stdout, stdout_tx));
-    let mut stderr_task = Some(tokio::spawn(bridge::pump_stderr(stderr)));
+    let (log_tx, mut log_rx) = mpsc::channel::<String>(LOG_CHANNEL_CAPACITY);
+    let mut stderr_task = Some(tokio::spawn(bridge::pump_stderr(stderr, log_tx)));
     let mut ping = PingTimer::new(config.ping_interval);
     let mut awaiting_pong = false;
     let mut stdout_open = true;
+    let mut logs_open = true;
     // `Some` exactly when the child exited on its own; `None` means the socket
     // (or liveness) ended first and the child must be killed.
     let mut exit: Option<ChildExit> = None;
@@ -217,6 +228,17 @@ pub(crate) async fn handle(
                     None => stdout_open = false,
                 }
             }
+            log = log_rx.recv(), if logs_open => {
+                match log {
+                    Some(text) => {
+                        if socket.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Child closed stderr; the exit tail still follows.
+                    None => logs_open = false,
+                }
+            }
             status = child.wait() => {
                 exit = Some(match status {
                     Ok(status) => ChildExit::from_status(&status),
@@ -251,7 +273,7 @@ pub(crate) async fn handle(
             // Child exited on its own: forward every message it produced
             // before the exit report, then the bounded stderr tail, then
             // close (spec ordering: no reordering across the exit frame).
-            let drained = drain_stdout(&mut socket, &mut stdout_rx).await;
+            let drained = drain_frames(&mut socket, &mut stdout_rx).await;
             let tail = match stderr_task.take() {
                 Some(task) => match tokio::time::timeout(bridge::EXIT_DRAIN_TIMEOUT, task).await {
                     Ok(Ok(tail)) => tail,
@@ -263,6 +285,9 @@ pub(crate) async fn handle(
             };
             stdout_task.abort();
             let _ = stdout_task.await;
+            // Log frames still queued precede the exit frame, so a crash's
+            // last stderr lines are readable before the session ends.
+            let drained = drained && drain_frames(&mut socket, &mut log_rx).await;
             if drained {
                 let _ = socket
                     .send(Message::Text(bridge::exit_frame(exit, &tail)))
@@ -305,9 +330,10 @@ pub(super) async fn reject(socket: &mut WebSocket, code: &str, message: &str) {
         .await;
 }
 
-/// Forward stdout messages still queued after the child was reaped. Returns
-/// false when a socket write failed (the client is gone).
-async fn drain_stdout(socket: &mut WebSocket, rx: &mut mpsc::Receiver<String>) -> bool {
+/// Forward frames still queued after the child was reaped (stdout messages,
+/// then stderr logs). Returns false when a socket write failed (the client is
+/// gone).
+async fn drain_frames(socket: &mut WebSocket, rx: &mut mpsc::Receiver<String>) -> bool {
     loop {
         match tokio::time::timeout(bridge::EXIT_DRAIN_TIMEOUT, rx.recv()).await {
             Ok(Some(text)) => {
@@ -357,7 +383,7 @@ impl PingTimer {
 mod tests {
     use super::*;
     use crate::build_app;
-    use crate::lsp::bridge::STDERR_TAIL_BYTES;
+    use crate::lsp::bridge::{LOG_CHUNK_BYTES, STDERR_TAIL_BYTES};
     use axum::Router;
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
@@ -887,7 +913,15 @@ process.exit(3);
         .await;
         expect_ready(&mut client).await;
 
-        let exit = next_json(&mut client).await;
+        // Stderr now also streams as `log` frames; the exit report is the
+        // first non-log control frame after them.
+        let exit = loop {
+            let value = next_json(&mut client).await;
+            if value["type"] == "log" {
+                continue;
+            }
+            break value;
+        };
         assert_eq!(exit["type"], "exit", "{exit}");
         assert!(exit.get("jsonrpc").is_none(), "control envelope: {exit}");
         assert_eq!(exit["code"], 3, "{exit}");
@@ -903,6 +937,132 @@ process.exit(3);
             "tail keeps the newest bytes: {stderr:?}"
         );
         assert!(marker.exists(), "the stub should have run");
+        expect_closed(&mut client).await;
+
+        cleanup(&server.dir).await;
+    }
+
+    /// Writes stderr while it runs, interleaved with stdout messages: an early
+    /// line, then (once the client sends anything) a 64 KiB burst in paced
+    /// 8 KiB writes, a second stdout message, and a final sentinel before
+    /// exiting 3.
+    const LOG_STUB: &str = r#"
+'use strict';
+const fs = require('fs');
+fs.writeFileSync(process.argv[2], 'started');
+function frame(text) {
+  return 'Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text;
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+process.stderr.write('EARLY-LOG\n');
+process.stdout.write(frame('{"jsonrpc":"2.0","method":"stub/first"}'));
+let pending = Buffer.alloc(0);
+let triggered = false;
+process.stdin.on('data', (chunk) => {
+  pending = Buffer.concat([pending, chunk]);
+  if (triggered || pending.indexOf('\r\n\r\n') < 0) return;
+  triggered = true;
+  (async () => {
+    for (let index = 0; index < 8; index++) {
+      fs.writeFileSync(2, Buffer.alloc(8 * 1024, 'e'));
+      await sleep(20);
+    }
+    process.stdout.write(frame('{"jsonrpc":"2.0","method":"stub/second"}'));
+    fs.writeFileSync(2, Buffer.from('TAIL-END\n'));
+    await sleep(20);
+    process.exit(3);
+  })();
+});
+"#;
+
+    /// Task 1.1 / spec "Session log stream": stderr reaches the client as
+    /// bounded `log` envelopes while the child runs, JSON-RPC frames keep
+    /// their one-message-per-frame order, and the exit frame still carries
+    /// its bounded tail last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stderr_streams_as_bounded_log_frames_before_the_exit_frame() {
+        if !node_available() {
+            eprintln!("skipping: `node` not installed");
+            return;
+        }
+        let dir = temp_dir("logs").await;
+        let script = write_stub(&dir, "log.js", LOG_STUB).await;
+        let marker = dir.join("started.txt");
+        let preset = stub_preset(
+            &script,
+            json!({ "args": [script.to_string_lossy().into_owned(), marker.to_string_lossy().into_owned()] }),
+        );
+        let server = start_server(dir, json!({ "stub": preset }), None, "", true).await;
+        let mut client = connect(
+            &server,
+            "/ws/lsp?preset=stub&path=src/main.rs",
+            server.token.as_deref(),
+        )
+        .await;
+        expect_ready(&mut client).await;
+
+        let mut methods: Vec<String> = Vec::new();
+        let mut log_texts: Vec<String> = Vec::new();
+        let mut exit: Option<Value> = None;
+        // The early line must arrive while the child is still running: it has
+        // not been told to produce the burst yet.
+        let first = next_json(&mut client).await;
+        assert_eq!(first["type"], "log", "{first}");
+        assert_eq!(first["stream"], "stderr");
+        assert!(first.get("jsonrpc").is_none(), "control envelope: {first}");
+        assert!(first["text"].as_str().unwrap().contains("EARLY-LOG"));
+        log_texts.push(first["text"].as_str().unwrap().to_string());
+        assert!(marker.exists(), "the stub should be running");
+
+        client
+            .send(WsMessage::Text(
+                r#"{"jsonrpc":"2.0","method":"stub/go"}"#.to_string(),
+            ))
+            .await
+            .unwrap();
+
+        loop {
+            let value = next_json(&mut client).await;
+            if value.get("jsonrpc").is_some() {
+                assert!(value.get("type").is_none(), "protocol frame: {value}");
+                methods.push(value["method"].as_str().unwrap().to_string());
+                continue;
+            }
+            match value["type"].as_str() {
+                Some("log") => {
+                    let text = value["text"].as_str().expect("log text");
+                    assert!(
+                        text.len() <= LOG_CHUNK_BYTES,
+                        "log chunk must be bounded, got {} bytes",
+                        text.len()
+                    );
+                    assert_eq!(value["stream"], "stderr");
+                    log_texts.push(text.to_string());
+                }
+                Some("exit") => {
+                    exit = Some(value);
+                    break;
+                }
+                other => panic!("unexpected control frame: {other:?} {value}"),
+            }
+        }
+
+        // JSON-RPC order and framing are untouched by the log stream.
+        assert_eq!(methods, vec!["stub/first", "stub/second"]);
+        // The burst was split into bounded chunks rather than one huge frame.
+        let burst_chunks = log_texts
+            .iter()
+            .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte == b'e'))
+            .count();
+        assert!(burst_chunks >= 2, "burst must be chunked: {log_texts:?}");
+        assert!(log_texts.iter().any(|text| text.contains("EARLY-LOG")));
+
+        let exit = exit.expect("an exit frame");
+        assert_eq!(exit["code"], 3, "{exit}");
+        assert!(exit.get("jsonrpc").is_none(), "control envelope: {exit}");
+        let stderr = exit["stderr"].as_str().expect("stderr tail");
+        assert!(stderr.len() <= STDERR_TAIL_BYTES, "{stderr}");
+        assert!(stderr.ends_with("TAIL-END\n"), "{stderr:?}");
         expect_closed(&mut client).await;
 
         cleanup(&server.dir).await;

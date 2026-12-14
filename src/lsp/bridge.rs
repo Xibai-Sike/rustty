@@ -45,6 +45,10 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// How many stderr bytes the exit frame carries (spec "Stderr stays bounded").
 pub const STDERR_TAIL_BYTES: usize = 8 * 1024;
 
+/// Bound on the text of one `log` control frame (spec "Log frames stay
+/// bounded"): a stderr burst is forwarded as chunks, never as one huge frame.
+pub const LOG_CHUNK_BYTES: usize = 4 * 1024;
+
 /// Read chunk size for both stdio pumps.
 const PUMP_BUFFER_BYTES: usize = 16 * 1024;
 
@@ -306,18 +310,57 @@ pub async fn pump_stdout(mut stdout: ChildStdout, tx: mpsc::Sender<String>) {
 }
 
 /// Drain the child's stderr, keeping only the last [`STDERR_TAIL_BYTES`]
-/// bytes, and return it (lossy UTF-8) when the stream closes.
-pub async fn pump_stderr(mut stderr: ChildStderr) -> String {
+/// bytes for the exit frame, and forward the output as it arrives in bounded
+/// `log` frames (spec "Session log stream").
+///
+/// Log delivery is best-effort: `try_send` drops a chunk when the client is
+/// slow instead of stalling the drain, so JSON-RPC keeps its own channel and
+/// the exit tail stays correct.
+pub async fn pump_stderr(mut stderr: ChildStderr, logs: mpsc::Sender<String>) -> String {
     let mut buffer = vec![0u8; PUMP_BUFFER_BYTES];
     let mut tail: VecDeque<u8> = VecDeque::with_capacity(STDERR_TAIL_BYTES);
+    let mut pending: Vec<u8> = Vec::new();
     loop {
         match stderr.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
-            Ok(read) => push_bounded_tail(&mut tail, &buffer[..read]),
+            Ok(read) => {
+                let chunk = &buffer[..read];
+                push_bounded_tail(&mut tail, chunk);
+                pending.extend_from_slice(chunk);
+                while let Some(text) = take_log_chunk(&mut pending, false) {
+                    let _ = logs.try_send(log_frame(&text));
+                }
+            }
         }
+    }
+    if let Some(text) = take_log_chunk(&mut pending, true) {
+        let _ = logs.try_send(log_frame(&text));
     }
     let bytes: Vec<u8> = tail.into_iter().collect();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Take one bounded chunk off `pending` as log text. Unless `flush`, an
+/// incomplete trailing UTF-8 sequence stays buffered so a multi-byte
+/// character split across reads is not mangled.
+fn take_log_chunk(pending: &mut Vec<u8>, flush: bool) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    let mut end = pending.len().min(LOG_CHUNK_BYTES);
+    if !flush {
+        if let Err(error) = std::str::from_utf8(&pending[..end]) {
+            if error.error_len().is_none() {
+                end = error.valid_up_to();
+                if end == 0 {
+                    return None;
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&pending[..end]).into_owned();
+    pending.drain(..end);
+    Some(text)
 }
 
 /// Keep the last [`STDERR_TAIL_BYTES`] bytes of `chunk` appended to `tail`.
@@ -367,6 +410,18 @@ pub fn error_frame(code: &str, message: &str) -> String {
         "type": "error",
         "code": code,
         "message": message,
+    })
+    .to_string()
+}
+
+/// `{"type":"log","stream":"stderr","text":"..."}` — child stderr forwarded
+/// while the session lives (spec "Session log stream"). Like every control
+/// envelope it carries no `jsonrpc` key, so it never shadows a protocol frame.
+pub fn log_frame(text: &str) -> String {
+    serde_json::json!({
+        "type": "log",
+        "stream": "stderr",
+        "text": text,
     })
     .to_string()
 }
@@ -539,6 +594,45 @@ mod tests {
         assert_eq!(value["signal"], 9);
         assert_eq!(value["stderr"], "tail");
         assert!(value.get("jsonrpc").is_none());
+
+        let log = log_frame("loading crates");
+        let value: Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(value["type"], "log");
+        assert_eq!(value["stream"], "stderr");
+        assert_eq!(value["text"], "loading crates");
+        assert!(value.get("jsonrpc").is_none());
+    }
+
+    #[test]
+    fn log_chunks_are_bounded_and_keep_split_characters_intact() {
+        let mut pending = vec![b'a'; LOG_CHUNK_BYTES * 2 + 5];
+        let first = take_log_chunk(&mut pending, false).unwrap();
+        assert_eq!(first.len(), LOG_CHUNK_BYTES);
+        let second = take_log_chunk(&mut pending, false).unwrap();
+        assert_eq!(second.len(), LOG_CHUNK_BYTES);
+        let third = take_log_chunk(&mut pending, false).unwrap();
+        assert_eq!(third, "aaaaa");
+        assert!(take_log_chunk(&mut pending, false).is_none());
+
+        // A multi-byte character cut by the chunk bound waits for its tail.
+        let mut pending = vec![b'a'; LOG_CHUNK_BYTES - 1];
+        pending.extend_from_slice("→".as_bytes());
+        let chunk = take_log_chunk(&mut pending, false).unwrap();
+        assert_eq!(chunk.len(), LOG_CHUNK_BYTES - 1);
+        assert_eq!(pending, "→".as_bytes());
+        assert_eq!(take_log_chunk(&mut pending, false).unwrap(), "→");
+
+        // An incomplete character below the bound stays buffered until the
+        // rest of it arrives.
+        let mut pending = "→".as_bytes()[..2].to_vec();
+        assert!(take_log_chunk(&mut pending, false).is_none());
+        pending.extend_from_slice(&"→".as_bytes()[2..]);
+        assert_eq!(take_log_chunk(&mut pending, false).unwrap(), "→");
+
+        // Flushing at EOF emits whatever is left, lossily.
+        let mut pending = vec![0xff, b'x'];
+        assert_eq!(take_log_chunk(&mut pending, true).unwrap(), "\u{fffd}x");
+        assert!(pending.is_empty());
     }
 
     async fn temp_dir(tag: &str) -> PathBuf {

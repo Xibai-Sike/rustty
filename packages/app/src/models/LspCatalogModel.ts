@@ -113,22 +113,7 @@ export class LspCatalogModel {
    * that suffix, and then the next shorter suffix, answers instead.
    */
   lookup(path: string): LspPresetLookup | null {
-    if (this.snapshot.servers.length === 0) return null;
-    const base = path.slice(path.lastIndexOf("/") + 1);
-    // Every dot starts a candidate suffix; iterate shortest → longest and take
-    // the longest match. `indexOf` skipping means `a.b.c.ts` yields
-    // `b.c.ts`, `c.ts`, `ts`.
-    const suffixes: string[] = [];
-    for (
-      let dot = base.indexOf(".");
-      dot !== -1;
-      dot = base.indexOf(".", dot + 1)
-    ) {
-      suffixes.push(base.slice(dot + 1));
-    }
-    for (let index = suffixes.length - 1; index >= 0; index -= 1) {
-      const extension = normalizeExtension(suffixes[index]);
-      if (extension.length === 0) continue;
+    for (const extension of this.suffixes(path)) {
       for (const claim of this.claimsFor().get(extension) ?? []) {
         if (claim.server.detected !== null && isLspEnabled(claim.presetId)) {
           return claim;
@@ -136,6 +121,38 @@ export class LspCatalogModel {
       }
     }
     return null;
+  }
+
+  /**
+   * The first entry claiming the path's extension, servable or not — what the
+   * status item names when nothing can serve the file, so it can explain why
+   * (command not detected, or switched off in Settings) instead of going blank.
+   * Null exactly when `lookup` finds no claimant at all.
+   */
+  claim(path: string): LspPresetLookup | null {
+    for (const extension of this.suffixes(path)) {
+      const claims = this.claimsFor().get(extension);
+      if (claims && claims.length > 0) return claims[0];
+    }
+    return null;
+  }
+
+  /** The path's normalized dot-suffixes, longest first; empty with no catalog. */
+  private suffixes(path: string): string[] {
+    if (this.snapshot.servers.length === 0) return [];
+    const base = path.slice(path.lastIndexOf("/") + 1);
+    // Every dot starts a candidate suffix: `a.b.c.ts` yields `b.c.ts`, `c.ts`,
+    // `ts`, so a multi-part extension wins over its shorter suffix.
+    const suffixes: string[] = [];
+    for (
+      let dot = base.indexOf(".");
+      dot !== -1;
+      dot = base.indexOf(".", dot + 1)
+    ) {
+      const extension = normalizeExtension(base.slice(dot + 1));
+      if (extension.length > 0) suffixes.push(extension);
+    }
+    return suffixes.reverse();
   }
 
   /** Test seam: synchronously install a catalog (or clear back to idle). */
