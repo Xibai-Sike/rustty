@@ -398,7 +398,7 @@ async fn discovery_noops_and_unreadable_directory() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
             fixture.root.join("archives"),
-            std::fs::Permissions::from_mode(0),
+            std::fs::Permissions::from_mode(0o0),
         )
         .unwrap();
         assert!(
