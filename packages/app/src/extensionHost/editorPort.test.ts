@@ -466,6 +466,36 @@ describe("the editor port over Monaco", () => {
     expect(dock.opened).toEqual([]);
   });
 
+  it("confines documents to the project's root and refuses another project's", async () => {
+    const editor = createEditorPort({
+      registry,
+      root: { ...root, path: "/srv/docs" },
+      dock,
+    });
+
+    // A document under the port's own root resolves to its relative path.
+    const uri = await editor.openDocument({
+      ...uriOf("src/a.ts"),
+      path: "/srv/docs/src/a.ts",
+    });
+    expect(uri.path).toBe("/srv/docs/src/a.ts");
+    expect(dock.opened).toEqual(["src/a.ts"]);
+
+    // Another project's root names no document here, and neither does a path
+    // that only shares the prefix or climbs out of the root: each is refused
+    // rather than rewritten into this project's tree.
+    for (const path of [
+      "/srv/project/src/a.ts",
+      "/srv/docs-other/src/a.ts",
+      "/srv/docs/../project/src/a.ts",
+    ]) {
+      await expect(
+        editor.openDocument({ ...uriOf("src/a.ts"), path }),
+      ).rejects.toThrow(/no workspace document/);
+    }
+    expect(dock.opened).toEqual(["src/a.ts"]);
+  });
+
   it("shows a document, selects what the call asks for, and focuses it", async () => {
     const editor = port();
     const id = await editor.showTextDocument(uriOf("src/b.ts"), {

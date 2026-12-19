@@ -26,6 +26,7 @@ import {
   type HostTransports,
 } from "@ttyx/vscode/browser";
 
+import { activeProjectId, subscribeActiveProject } from "../projects/projectsStore";
 import {
   apiUrl,
   getServerEndpoint,
@@ -198,10 +199,18 @@ export function createAppExtensionHosts(
   const bootstrap = createExtensionHostBootstrap({
     isEnabled: isExtensionHostEnabled,
     scanUrl: apiUrl("/api/vscode/scan-extensions"),
-    fileRootUrl: apiUrl("/api/files/root"),
+    // The workspace folder is the active project's root, so the root URL
+    // is read at every bootstrap rather than captured once: a project
+    // switch bootstraps again against the new root.
+    fileRootUrl: () =>
+      apiUrl(`/api/files/root?project=${encodeURIComponent(activeProjectId())}`),
     transports,
     createPorts: (folders: readonly WorkspaceFolder[]): ExtensionHostPorts => {
       const root = folders[0].uri;
+      // The ports address the same project the folder was authored for:
+      // the folder is that project's root, and a request against another
+      // root would resolve against the wrong tree.
+      const project = activeProjectId();
       return {
         editor: createEditorPort({
           registry: editorRegistry,
@@ -209,14 +218,14 @@ export function createAppExtensionHosts(
           dock: appEditorDock,
         }),
         editorTabs: createEditorTabsPort({ registry: editorRegistry, root }),
-        fileSystem: createFileSystemPort(),
+        fileSystem: createFileSystemPort(project),
         clipboard: createClipboardPort(),
         storage: createExtensionStoragePort({ root }),
         window: windowService.port,
         statusBar: statusBarService.port,
         output: outputService.port,
         commands: createCommandsPort(),
-        workspace: createWorkspacePort(),
+        workspace: createWorkspacePort(project),
       };
     },
     // ttyx persists the configuration layers per workspace root, so the store
@@ -247,13 +256,23 @@ export function createAppExtensionHosts(
     snapshot = state;
   });
 
+  const rebootstrap = async (): Promise<ExtensionHostState> => {
+    authorization = await workerAuthorization();
+    return bootstrap.bootstrap();
+  };
+
+  // The hosts' workspace folder is the active project's root, so a project
+  // switch ends the running sessions and bootstraps again: the new folder
+  // is authored and the old sessions are gone.
+  stopProjectWatch = subscribeActiveProject((projectId) => {
+    log(`the active project changed to ${projectId}`);
+    void rebootstrap();
+  });
+
   return {
     state: () => snapshot,
     subscribe: bootstrap.subscribe,
-    rebootstrap: async () => {
-      authorization = await workerAuthorization();
-      return bootstrap.bootstrap();
-    },
+    rebootstrap,
     end: bootstrap.end,
     window: windowService,
     statusBar: statusBarService,
@@ -262,6 +281,9 @@ export function createAppExtensionHosts(
 }
 
 let current: AppExtensionHosts | null = null;
+
+/** Stops the active-project watch of the current hosts, if any. */
+let stopProjectWatch: (() => void) | null = null;
 
 /** The app's one extension-host surface, created on first use. */
 export function appExtensionHosts(): AppExtensionHosts {
@@ -319,5 +341,7 @@ export async function startAppExtensionHosts(
 
 /** Test seam: forget the singleton so the next use creates a fresh one. */
 export function __resetAppExtensionHostsForTests(): void {
+  stopProjectWatch?.();
+  stopProjectWatch = null;
   current = null;
 }

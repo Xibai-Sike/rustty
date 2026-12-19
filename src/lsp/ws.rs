@@ -46,6 +46,7 @@ use tokio::sync::mpsc;
 use crate::config::Config;
 use crate::lsp::bridge::{self, ChildExit, SpawnedChild};
 use crate::lsp::{relay, root, LspRegistry};
+use crate::projects::ProjectRegistry;
 use crate::vscode::Manager;
 
 /// WS close codes (axum 0.7 carries raw u16 codes): 1000 after a delivered
@@ -71,6 +72,9 @@ pub(crate) struct LspWsQuery {
     pub preset: Option<String>,
     /// Workspace-relative path of the file being opened.
     pub path: Option<String>,
+    /// The project the path is relative to; absent names the default
+    /// project.
+    pub project: Option<String>,
 }
 
 /// Upgrade handler body: resolve, spawn, and bridge until one side ends.
@@ -79,13 +83,14 @@ pub(crate) async fn handle(
     config: Arc<Config>,
     lsp: Arc<LspRegistry>,
     vscode: Arc<Manager>,
+    projects: Option<Arc<ProjectRegistry>>,
     query: LspWsQuery,
 ) {
     // 0. The reserved `vscode` id is served by the extension host behind
     //    ttyx's relay, never by a registry child — it wins over a preset that
     //    happens to carry the same id (add-vscode-language-facade task 5.1).
     if query.preset.as_deref() == Some(relay::PRESET_ID) {
-        return relay::handle(socket, config, vscode, query).await;
+        return relay::handle(socket, config, vscode, projects, query).await;
     }
 
     // 1. Registry lookup. Unknown ids (including every id when the server runs
@@ -102,8 +107,8 @@ pub(crate) async fn handle(
     };
 
     // 2. Server-side workspace setup. The browser cannot see the server
-    //    filesystem, so the absolute file root is resolved here (design D5).
-    let Some(configured_root) = config.file_root.clone() else {
+    //    filesystem, so the absolute project root is resolved here (design D5).
+    let Some(projects) = projects.clone() else {
         reject(
             &mut socket,
             "invalid_path",
@@ -112,18 +117,19 @@ pub(crate) async fn handle(
         .await;
         return;
     };
-    let file_root = match tokio::fs::canonicalize(&configured_root).await {
-        Ok(root) => root,
+    let project = match projects.get(query.project.as_deref()) {
+        Ok(project) => project,
         Err(_) => {
             reject(
                 &mut socket,
                 "invalid_path",
-                "the configured file root is not available",
+                "the requested project is not registered",
             )
             .await;
             return;
         }
     };
+    let file_root = project.root.clone();
     let Some(workspace_path) = query.path.as_deref() else {
         reject(
             &mut socket,

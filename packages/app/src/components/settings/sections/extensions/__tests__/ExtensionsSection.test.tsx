@@ -90,7 +90,9 @@ function stubServer(
       stub.urls.push(url);
       if (url.endsWith("/api/vscode/status")) return json(reported);
       if (url.endsWith("/token")) return json({ token: "dXNlcjpwYXNz" });
-      if (url.endsWith("/api/files/root")) return json({ path: "/srv/root" });
+      if (url.split("?")[0].endsWith("/api/files/root")) {
+        return json({ path: "/srv/root" });
+      }
       if (url.endsWith("/api/vscode/scan-extensions")) {
         return stub.scanStatus === 200
           ? json(scanOf(extensions))

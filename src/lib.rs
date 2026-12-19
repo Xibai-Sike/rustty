@@ -12,6 +12,7 @@ mod matcher;
 mod osc133;
 mod osc7;
 mod processes;
+mod projects;
 mod pty;
 mod session;
 mod shell;
@@ -44,7 +45,7 @@ use tracing_subscriber::EnvFilter;
 use agent::AgentManager;
 pub use config::Config;
 pub use file_service::{FileError, FileService, WatchRegistry};
-use git_service::GitService;
+use projects::ProjectRegistry;
 use session::SessionManager;
 pub use theme_service::ThemeCatalog;
 
@@ -53,8 +54,9 @@ pub struct AppState {
     pub(crate) config: Arc<Config>,
     pub(crate) sessions: Arc<SessionManager>,
     pub(crate) hostname: String,
-    pub(crate) file_service: Option<Arc<FileService>>,
-    pub(crate) git_service: Option<Arc<GitService>>,
+    /// The registered workspace roots: the default project (the
+    /// configured file root) and every project a client registered.
+    pub(crate) projects: Option<Arc<ProjectRegistry>>,
     /// Built-in appearance catalog; `None` when the catalog directory is
     /// missing or invalid — the appearance routes stay mounted and answer
     /// 503 `theme_catalog_unavailable` (design D6).
@@ -120,8 +122,21 @@ async fn build_app_with_manager(
         .map(|h| h.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "localhost".to_string());
 
-    let git_service = match cfg.file_root.as_deref() {
-        Some(root) => Some(Arc::new(GitService::new(root).await?)),
+    // The project registry holds the workspace roots: the configured file
+    // root is the default project, and a client may register more whose path
+    // resolves inside the permitted parent.
+    let projects = match cfg.file_root.as_deref() {
+        Some(root) => Some(Arc::new(
+            ProjectRegistry::new(
+                root,
+                cfg.projects_parent
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new("/")),
+                cfg.file_text_limit,
+                cfg.file_upload_limit,
+            )
+            .await?,
+        )),
         None => None,
     };
     // The PTY spawns in `-w`'s directory, or in the server's own working
@@ -132,13 +147,7 @@ async fn build_app_with_manager(
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
     });
-    let sessions = SessionManager::new(cfg.scrollback_lines, spawn_cwd, git_service.clone());
-    let file_service = match cfg.file_root.as_deref() {
-        Some(root) => Some(Arc::new(
-            FileService::new(root, cfg.file_text_limit, cfg.file_upload_limit).await?,
-        )),
-        None => None,
-    };
+    let sessions = SessionManager::new(cfg.scrollback_lines, spawn_cwd, projects.clone());
     // Agent-run channel: the engines registry comes from the optional
     // `--engines-config` document (absent = empty registry, endpoints stay
     // mounted and reject every engine name — design Migration Plan).
@@ -186,8 +195,7 @@ async fn build_app_with_manager(
         )),
         sessions,
         hostname,
-        file_service,
-        git_service,
+        projects,
         theme_catalog,
         agents,
         lsp: Arc::new(lsp),
@@ -397,8 +405,24 @@ fn app_router(config: Arc<Config>, state: AppState) -> Router {
         );
     }
 
-    if state.file_service.is_some() {
+    if state.projects.is_some() {
         app = app
+            .route(
+                &format!("{}/api/projects", base),
+                get(projects::list_handler)
+                    .post(projects::register_handler)
+                    .layer(middleware::from_fn_with_state(
+                        config.clone(),
+                        auth_middleware,
+                    )),
+            )
+            .route(
+                &format!("{}/api/projects/:id", base),
+                delete(projects::remove_handler).layer(middleware::from_fn_with_state(
+                    config.clone(),
+                    auth_middleware,
+                )),
+            )
             .nest(
                 &format!("{}/api/git", base),
                 git_service::router().layer(middleware::from_fn_with_state(
@@ -827,7 +851,10 @@ async fn lsp_ws_handler(
     let config = state.config.clone();
     let lsp = state.lsp.clone();
     let vscode = state.vscode.clone();
-    upgrade.on_upgrade(move |socket| lsp::ws::handle(socket, config, lsp, vscode, query))
+    upgrade.on_upgrade(move |socket| {
+        let projects = state.projects.clone();
+        lsp::ws::handle(socket, config, lsp, vscode, projects, query)
+    })
 }
 
 /// `/ws/ext-host` upgrade: one node extension-host session per socket. The
@@ -1080,6 +1107,7 @@ mod tests {
             static_dir: None,
             index: None,
             file_root,
+            projects_parent: None,
             ignore_pattern: None,
             file_text_limit: 2 * 1024 * 1024,
             file_upload_limit: 100 * 1024 * 1024,
@@ -1396,6 +1424,196 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
+    /// Register a second project and return its identifier.
+    async fn register_project(app: &Router, path: &std::path::Path) -> String {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/projects")
+            .header("content-type", "application/json")
+            .body(Body::from(format!("{{\"path\":\"{}\"}}", path.display())))
+            .unwrap();
+        let (status, json, _) = json_response(app, request).await;
+        assert_eq!(status, StatusCode::CREATED);
+        json["id"].as_str().unwrap().to_string()
+    }
+
+    /// A root with one file, and a second, separate root with another — the
+    /// second project is a peer of the first, not a directory inside it.
+    async fn two_project_roots() -> (PathBuf, PathBuf) {
+        let root = temp_root().await;
+        tokio::fs::write(root.join("default.txt"), b"default")
+            .await
+            .unwrap();
+        let second = temp_root().await;
+        tokio::fs::write(second.join("second.txt"), b"second")
+            .await
+            .unwrap();
+        (root, second)
+    }
+
+    /// Remove both project roots.
+    async fn remove_project_roots(root: &PathBuf, second: &PathBuf) {
+        let _ = tokio::fs::remove_dir_all(root).await;
+        let _ = tokio::fs::remove_dir_all(second).await;
+    }
+
+    #[tokio::test]
+    async fn a_file_request_resolves_against_the_named_project() {
+        let (root, second) = two_project_roots().await;
+        let config = config_for(Some(root.clone()), "", None);
+        let app = build_app(config).await.unwrap();
+        let project = register_project(&app, &second).await;
+
+        // The named project serves its own root.
+        let request = Request::builder()
+            .uri(format!("/api/files/tree?project={project}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        let names = json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["second.txt".to_string()]);
+
+        // An unnamed request keeps the default project's root.
+        let request = Request::builder()
+            .uri("/api/files/tree")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        let names = json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["default.txt".to_string()]);
+
+        remove_project_roots(&root, &second).await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_project_is_refused() {
+        let (root, second) = two_project_roots().await;
+        let config = config_for(Some(root.clone()), "", None);
+        let app = build_app(config).await.unwrap();
+
+        let request = Request::builder()
+            .uri("/api/files/tree?project=nope")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json["error"], "unknown_project");
+
+        remove_project_roots(&root, &second).await;
+    }
+
+    #[tokio::test]
+    async fn the_file_root_endpoint_reports_the_named_project() {
+        let (root, second) = two_project_roots().await;
+        let config = config_for(Some(root.clone()), "", None);
+        let app = build_app(config).await.unwrap();
+        let project = register_project(&app, &second).await;
+
+        let request = Request::builder()
+            .uri(format!("/api/files/root?project={project}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json["path"].as_str().unwrap(),
+            tokio::fs::canonicalize(&second)
+                .await
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+
+        // Without a project the default project's root is reported.
+        let request = Request::builder()
+            .uri("/api/files/root")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json["path"].as_str().unwrap(),
+            tokio::fs::canonicalize(&root)
+                .await
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+
+        remove_project_roots(&root, &second).await;
+    }
+
+    #[tokio::test]
+    async fn file_operations_resolve_against_the_named_project() {
+        let (root, second) = two_project_roots().await;
+        let config = config_for(Some(root.clone()), "", None);
+        let app = build_app(config).await.unwrap();
+        let project = register_project(&app, &second).await;
+
+        // The text endpoint reads the named project's file.
+        let request = Request::builder()
+            .uri(format!("/api/files/text?path=second.txt&project={project}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["content"], "second");
+
+        // The same relative path in the default project names another file —
+        // and here it does not exist at all.
+        let request = Request::builder()
+            .uri("/api/files/text?path=second.txt")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The name search scopes to the named project.
+        let request = Request::builder()
+            .uri(format!("/api/files/search?name=second&project={project}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["files"].as_array().unwrap().len(), 1);
+
+        // The content search scopes to the named project too.
+        let request = Request::builder()
+            .uri(format!(
+                "/api/files/content/search?query=second&project={project}"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let (status, json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["files"].as_array().unwrap().len(), 1);
+
+        // A mutation lands inside the named project.
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/files/mkdir?path=made&project={project}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _json, _) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(second.join("made").is_dir());
+        assert!(!root.join("made").exists());
+
+        remove_project_roots(&root, &second).await;
+    }
+
     #[tokio::test]
     async fn file_watch_route_works_with_file_root_and_base_path() {
         let root = temp_root().await;
@@ -1519,10 +1737,11 @@ mod tests {
             )),
             sessions,
             hostname: "test".to_string(),
-            file_service: Some(std::sync::Arc::new(
-                crate::FileService::new(&root, 1024, 1024).await.unwrap(),
+            projects: Some(std::sync::Arc::new(
+                crate::projects::ProjectRegistry::new(&root, std::path::Path::new("/"), 1024, 1024)
+                    .await
+                    .unwrap(),
             )),
-            git_service: None,
             theme_catalog: None,
             agents: std::sync::Arc::new(crate::agent::AgentManager::new(
                 crate::config::EngineRegistry::default(),
@@ -1582,6 +1801,87 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn a_watch_under_a_second_project_maps_events_through_its_own_root() {
+        let (root, second) = two_project_roots().await;
+        let config = std::sync::Arc::new(config_for(Some(root.clone()), "", None));
+        let registry = std::sync::Arc::new(crate::WatchRegistry::new());
+        let sessions = crate::session::SessionManager::new(100, None, None);
+        let state = crate::AppState {
+            snapshot_dir: root.clone(),
+            config: config.clone(),
+            captures: std::sync::Arc::new(crate::snapshot::capture::state::CaptureManager::new(
+                sessions.clone(),
+            )),
+            sessions,
+            hostname: "test".to_string(),
+            projects: Some(std::sync::Arc::new(
+                crate::projects::ProjectRegistry::new(&root, std::path::Path::new("/"), 1024, 1024)
+                    .await
+                    .unwrap(),
+            )),
+            theme_catalog: None,
+            agents: std::sync::Arc::new(crate::agent::AgentManager::new(
+                crate::config::EngineRegistry::default(),
+                root.join("agent-runs"),
+            )),
+            lsp: std::sync::Arc::new(crate::lsp::LspRegistry::default()),
+            vscode: std::sync::Arc::new(crate::vscode::Manager::new(&Config::test_default())),
+            watch_registry: registry.clone(),
+        };
+        let app = crate::app_router(config, state);
+        let project = register_project(&app, &second).await;
+
+        // One watch on the default project, one on the second project.
+        let request = Request::builder()
+            .uri("/api/files/watch")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut default_stream = response.into_body().into_data_stream();
+
+        let request = Request::builder()
+            .uri(format!("/api/files/watch?project={project}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut second_stream = response.into_body().into_data_stream();
+
+        assert_eq!(
+            registry.watch_count(),
+            2,
+            "each project root keeps its own native watcher"
+        );
+
+        // A write inside the second project arrives on its stream, with the
+        // path relative to that project's root.
+        tokio::fs::write(second.join("watched.txt"), b"hi")
+            .await
+            .unwrap();
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), second_stream.next())
+            .await
+            .expect("watch event should be delivered")
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(chunk.to_vec()).unwrap();
+        assert!(text.contains("watched.txt"), "{text}");
+        assert!(text.contains("\"kind\":\"create\""), "{text}");
+
+        // The default project's stream stays quiet about the other project.
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), default_stream.next()).await;
+        assert!(
+            result.is_err(),
+            "a write in another project must not reach this project's stream"
+        );
+
+        drop(default_stream);
+        drop(second_stream);
+        remove_project_roots(&root, &second).await;
     }
 
     #[tokio::test]
@@ -2133,8 +2433,7 @@ mod tests {
                     )),
                     sessions,
                     hostname: "test".to_string(),
-                    file_service: None,
-                    git_service: None,
+                    projects: None,
                     theme_catalog: None,
                     agents: Arc::new(crate::agent::AgentManager::new(
                         crate::config::EngineRegistry::default(),
@@ -2258,8 +2557,7 @@ call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"finish","a
                 )),
                 sessions: sessions.clone(),
                 hostname: "test".to_string(),
-                file_service: None,
-                git_service: None,
+                projects: None,
                 theme_catalog: None,
                 agents: Arc::new(crate::agent::AgentManager::new(
                     crate::config::EngineRegistry::from_templates(engines),
@@ -2452,8 +2750,7 @@ call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"finish","a
                 )),
                 sessions: sessions.clone(),
                 hostname: "test".to_string(),
-                file_service: None,
-                git_service: None,
+                projects: None,
                 theme_catalog: None,
                 agents: Arc::new(crate::agent::AgentManager::new(
                     crate::config::EngineRegistry::from_templates(engines),

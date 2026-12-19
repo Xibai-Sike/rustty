@@ -23,8 +23,14 @@ describe("default panel registrations (sidebar-placement delta)", () => {
     registerDefaultSidebarPanels(config);
   });
 
-  test("the sessions panel stays on the left rail", () => {
-    expect(getLeftRailPanels().map((p) => p.id)).toEqual(["sessions"]);
+  test("the sessions and projects panels register on the left rail", () => {
+    expect(getLeftRailPanels().map((p) => p.id)).toEqual([
+      "sessions",
+      "projects",
+    ]);
+    const projects = getLeftRailPanels()[1];
+    expect(projects.label).toBe("Projects");
+    expect(projects.icon).toBeTruthy();
   });
 
   test("info, files, search and git register as right-zone surfaces", () => {

@@ -367,8 +367,7 @@ mod tests {
             captures: Arc::new(super::super::state::CaptureManager::new(sessions.clone())),
             sessions,
             hostname: "test".to_string(),
-            file_service: None,
-            git_service: None,
+            projects: None,
             theme_catalog: None,
             agents: Arc::new(AgentManager::new(
                 EngineRegistry::default(),

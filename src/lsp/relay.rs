@@ -35,6 +35,7 @@ use crate::config::Config;
 use crate::lsp::bridge::{self, ChildExit, FrameParser};
 use crate::lsp::ws::{reject, PingTimer, CLOSE_NORMAL, STDOUT_CHANNEL_CAPACITY};
 use crate::lsp::{root, LspWsQuery};
+use crate::projects::ProjectRegistry;
 use crate::vscode::{Manager, ServerState};
 
 /// The reserved preset id (design decision 5). It is never read from the
@@ -92,11 +93,12 @@ pub(crate) async fn handle(
     mut socket: WebSocket,
     config: Arc<Config>,
     vscode: Arc<Manager>,
+    projects: Option<Arc<ProjectRegistry>>,
     query: LspWsQuery,
 ) {
     // 1. Server-side workspace setup, identical to a registry session: the
     //    browser only ever handles workspace-relative paths.
-    let Some(configured_root) = config.file_root.clone() else {
+    let Some(projects) = projects.clone() else {
         reject(
             &mut socket,
             "invalid_path",
@@ -105,18 +107,19 @@ pub(crate) async fn handle(
         .await;
         return;
     };
-    let file_root = match tokio::fs::canonicalize(&configured_root).await {
-        Ok(root) => root,
+    let project = match projects.get(query.project.as_deref()) {
+        Ok(project) => project,
         Err(_) => {
             reject(
                 &mut socket,
                 "invalid_path",
-                "the configured file root is not available",
+                "the requested project is not registered",
             )
             .await;
             return;
         }
     };
+    let file_root = project.root.clone();
     let Some(workspace_path) = query.path.as_deref() else {
         reject(
             &mut socket,
@@ -769,6 +772,94 @@ setInterval(() => {}, 1000);
         let mut client = connect(&server, "/ws/lsp?preset=vscode&path=loose/notes.txt").await;
         let ready = expect_ready(&mut client).await;
         assert_eq!(ready["root"], canonical(root.clone()).await);
+        drop(client);
+
+        let _ = tokio::fs::remove_dir_all(&server.dir).await;
+    }
+
+    /// Post a JSON body over plain HTTP and return the parsed response.
+    async fn post_json(server: &TestServer, path: &str, body: Value) -> Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .unwrap();
+        let payload = body.to_string();
+        let auth = server
+            .token
+            .as_deref()
+            .map(|token| format!("Authorization: Basic {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or("{}");
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    }
+
+    /// The LSP workspace root resolves against the project the request names,
+    /// and the ready frame reports that project's root — not the server-wide
+    /// file root.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_workspace_root_follows_the_named_project() {
+        let dir = temp_dir("project").await;
+        let root = dir.join("workspace");
+        tokio::fs::create_dir_all(root.join("crate/src"))
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("crate/Cargo.toml"), "marker")
+            .await
+            .unwrap();
+        let second = dir.join("second");
+        tokio::fs::create_dir_all(second.join("crate/src"))
+            .await
+            .unwrap();
+        tokio::fs::write(second.join("crate/Cargo.toml"), "marker")
+            .await
+            .unwrap();
+        let relay = FakeRelay::start().await;
+        let server =
+            start_server(dir, json!({}), running(Some(relay.address.clone()), &root)).await;
+
+        // Register the second project.
+        let body = post_json(
+            &server,
+            "/api/projects",
+            json!({ "path": second.to_string_lossy() }),
+        )
+        .await;
+        let project = body["id"].as_str().expect("a project id").to_string();
+
+        // The same relative path resolves inside the named project.
+        let mut client = connect(
+            &server,
+            &format!("/ws/lsp?preset=vscode&path=crate/src/lib.rs&project={project}"),
+        )
+        .await;
+        let ready = expect_ready(&mut client).await;
+        assert_eq!(ready["root"], canonical(second.join("crate")).await);
+        assert_eq!(ready["fileRoot"], canonical(second.clone()).await);
+        drop(client);
+
+        // Without a project it resolves inside the default project.
+        let mut client = connect(&server, "/ws/lsp?preset=vscode&path=crate/src/lib.rs").await;
+        let ready = expect_ready(&mut client).await;
+        assert_eq!(ready["root"], canonical(root.join("crate")).await);
+        assert_eq!(ready["fileRoot"], canonical(root.clone()).await);
+        drop(client);
+
+        // A path that leaves the project is refused before the relay is
+        // contacted.
+        let mut client = connect(
+            &server,
+            &format!("/ws/lsp?preset=vscode&path=../outside.rs&project={project}"),
+        )
+        .await;
+        expect_error(&mut client, "invalid_path").await;
+        expect_closed(&mut client).await;
         drop(client);
 
         let _ = tokio::fs::remove_dir_all(&server.dir).await;

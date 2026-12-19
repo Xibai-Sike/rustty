@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createFileSystemPort } from "./fileSystemPort";
 
-const port = createFileSystemPort();
+const port = createFileSystemPort("default");
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -38,7 +38,7 @@ describe("file-system port", () => {
 
     expect(decoder.decode(bytes)).toBe("hello");
     expect(fetchSpy.mock.calls[0][0]).toContain(
-      "/api/files/download?path=notes.txt",
+      "/api/files/download?project=default&path=notes.txt",
     );
   });
 
@@ -60,7 +60,7 @@ describe("file-system port", () => {
     await port.writeFile("notes.txt", encoder.encode("hello"));
 
     const [url, init] = fetchSpy.mock.calls[0];
-    expect(url).toContain("/api/files/upload?path=notes.txt");
+    expect(url).toContain("/api/files/upload?project=default&path=notes.txt");
     expect(init?.method).toBe("POST");
     expect(decoder.decode(init?.body as Uint8Array)).toBe("hello");
   });
@@ -68,7 +68,9 @@ describe("file-system port", () => {
   it("creates a directory, and reports an existing one", async () => {
     fetchSpy.mockResolvedValueOnce(json({ path: "docs" }));
     await port.createDirectory("docs");
-    expect(fetchSpy.mock.calls[0][0]).toContain("/api/files/mkdir?path=docs");
+    expect(fetchSpy.mock.calls[0][0]).toContain(
+      "/api/files/mkdir?project=default&path=docs",
+    );
 
     fetchSpy.mockResolvedValueOnce(
       json({ error: "conflict", message: "exists" }, 409),
@@ -145,7 +147,7 @@ describe("file-system port", () => {
     await port.delete("docs", { recursive: true });
 
     expect(fetchSpy.mock.calls[0][0]).toContain(
-      "/api/files/text?path=docs&recursive=1",
+      "/api/files/text?project=default&path=docs&recursive=1",
     );
     expect(fetchSpy.mock.calls[0][1]?.method).toBe("DELETE");
   });

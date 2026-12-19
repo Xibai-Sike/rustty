@@ -10,6 +10,7 @@ import {
   subscribeReveal,
 } from "../../files/revealIntent";
 import { lspSessionManager } from "../../lsp/lspSessionManager";
+import { DEFAULT_PROJECT_ID, useProjects } from "../../projects/ProjectsController";
 import { useLspDocument } from "../../lsp/useLspDocument";
 import { useLspDocumentSymbols } from "../../lsp/useLspDocumentSymbols";
 import { useResolvedIconTheme } from "../../theme";
@@ -44,6 +45,11 @@ function errorMessage(error: FileApiError | Error): string {
 }
 
 export function FileEditor({ path, onPathNavigate }: Props) {
+  // The editor reads the active project's tree: a path is workspace-relative
+  // to that project's root, so a project switch re-reads the file against the
+  // new root rather than saving one project's content into another's.
+  const { activeId } = useProjects();
+  const project = activeId ?? DEFAULT_PROJECT_ID;
   const contentRef = useRef("");
   const baselineRef = useRef("");
   const etagRef = useRef("");
@@ -52,7 +58,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
   // read fresh on open. Folders expand inside the menu; files open here.
   const loadPathSiblings = useCallback(
     async (directory: string) => {
-      const page = await fetchFileTree(directory);
+      const page = await fetchFileTree(project, directory);
       return page.entries.map((entry) => ({
         path: entry.path,
         name: entry.name,
@@ -60,7 +66,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
         current: entry.path === path,
       }));
     },
-    [path],
+    [path, project],
   );
   const navigate = onPathNavigate ?? openFile;
 
@@ -121,7 +127,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
       setSaveError(null);
       if (discardLocal) setConflict(false);
       try {
-        const file = await fetchFileText(path);
+        const file = await fetchFileText(project, path);
         contentRef.current = file.content;
         baselineRef.current = file.content;
         etagRef.current = file.etag;
@@ -136,7 +142,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
         setLoadState({ status: "error", error: normalized });
       }
     },
-    [path],
+    [path, project],
   );
 
   useEffect(() => {
@@ -149,6 +155,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
     setSaveError(null);
     try {
       const result = await saveFileText(
+        project,
         path,
         contentRef.current,
         etagRef.current,
@@ -180,7 +187,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
     } finally {
       setSaving(false);
     }
-  }, [dirty, path, saving]);
+  }, [dirty, path, project, saving]);
   saveRef.current = save;
 
   // The extension host's editor port (add-browser-extension-host, task 6.1)
@@ -206,7 +213,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
 
   const overwrite = useCallback(async () => {
     try {
-      const current = await fetchFileText(path);
+      const current = await fetchFileText(project, path);
       etagRef.current = current.etag;
       await save();
     } catch (error) {
@@ -214,7 +221,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
         error instanceof Error ? error.message : "Failed to overwrite file",
       );
     }
-  }, [path, save]);
+  }, [path, project, save]);
 
   if (loadState.status === "loading") {
     return <PaneState spin>Loading {path}…</PaneState>;
@@ -256,7 +263,7 @@ export function FileEditor({ path, onPathNavigate }: Props) {
               Retry
             </Button>
             <Button asChild size="sm" variant="ghost">
-              <a href={createFileDownloadUrl(path)} download>
+              <a href={createFileDownloadUrl(project, path)} download>
                 Download file
               </a>
             </Button>

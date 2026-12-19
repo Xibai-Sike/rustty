@@ -13,6 +13,8 @@ import {
   workerExtension,
   workerInitData,
 } from "../../../../vscode/browser/tests/support.js";
+import { projectsApi } from "../../projects/ProjectsController";
+import { __resetProjectsForTests } from "../../projects/projectsStore";
 import type { VscodeStatus } from "../../utils/vscodeApi";
 import {
   __resetAppExtensionHostsForTests,
@@ -45,6 +47,9 @@ stubNodeRealms();
 const FILE_ROOT = "/srv/root";
 const TOKEN = "dXNlcjpwYXNz";
 
+/** The URL's route, without its query — the stub matches on the route. */
+const routeOf = (url: string): string => url.split("?")[0];
+
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
     status,
@@ -57,6 +62,8 @@ interface ServerStub {
   status: VscodeStatus;
   scanStatus: number;
   root: string;
+  /** The root each project reports, keyed by project id. */
+  roots: Record<string, string>;
 }
 
 function status(overrides: Partial<VscodeStatus> = {}): VscodeStatus {
@@ -84,6 +91,7 @@ function stubServer(
     status: status(),
     scanStatus: 200,
     root: FILE_ROOT,
+    roots: {},
     ...overrides,
   };
   vi.stubGlobal(
@@ -92,7 +100,15 @@ function stubServer(
       stub.urls.push(url);
       if (url.endsWith("/api/vscode/status")) return json(stub.status);
       if (url.endsWith("/token")) return json({ token: TOKEN });
-      if (url.endsWith("/api/files/root")) return json({ path: stub.root });
+      if (routeOf(url).endsWith("/api/files/root")) {
+        const project = new URL(url, "http://localhost:3000").searchParams.get(
+          "project",
+        );
+        return json({
+          path:
+            (project !== null ? stub.roots[project] : undefined) ?? stub.root,
+        });
+      }
       if (url.endsWith("/api/vscode/scan-extensions")) {
         return stub.scanStatus === 200
           ? json(scanOf(extensions))
@@ -164,6 +180,7 @@ beforeEach(() => {
   __resetExtensionHostForTests();
   __resetAppExtensionHostsForTests();
   localStorage.clear();
+  __resetProjectsForTests();
   stubWorker();
 });
 
@@ -207,7 +224,9 @@ describe("the app's extension hosts", () => {
     expect(state.running).toEqual([]);
     expect(factory.workers).toHaveLength(0);
     expect(factory.nodes).toHaveLength(0);
-    expect(server.urls.some((url) => url.endsWith("/api/files/root"))).toBe(
+    expect(
+      server.urls.some((url) => routeOf(url).endsWith("/api/files/root")),
+    ).toBe(
       false,
     );
   });
@@ -247,8 +266,47 @@ describe("the app's extension hosts", () => {
     // The logs directory was created through ttyx's own file API.
     expect(
       server.urls.some((url) =>
-        url.includes("/api/files/mkdir?path=.ttyx%2Fextension-host"),
+        url.includes(
+          "/api/files/mkdir?project=default&path=.ttyx%2Fextension-host",
+        ),
       ),
+    ).toBe(true);
+  });
+
+  it("hosts the active project's root and bootstraps again when the project changes", async () => {
+    const server = stubServer([workerExtension], {
+      roots: { default: "/srv/root", docs: "/srv/docs" },
+    });
+    projectsApi.setProjects([
+      { id: "default", alias: "Workspace", path: "/srv/root" },
+      { id: "docs", alias: "Docs", path: "/srv/docs" },
+    ]);
+    projectsApi.chooseProject("default");
+    await loadExtensionHostFlag();
+    const factory = transportFactory(pipeScanOf([workerExtension]));
+    const host = makeHosts({ transports: factory.transports });
+
+    const first = await host.rebootstrap();
+    expect(first.running).toEqual(["worker"]);
+    expect(
+      workerInitData(factory.workers[0]).workspace.folders[0].uri.path,
+    ).toBe("/srv/root");
+
+    projectsApi.chooseProject("docs");
+
+    // The change ended the running session and bootstrapped again against
+    // the new project's root.
+    await vi.waitFor(() => expect(factory.workers).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(factory.workers[0].worker.terminated).toBe(true),
+    );
+    await vi.waitFor(() => expect(host.state().running).toEqual(["worker"]));
+    expect(
+      workerInitData(factory.workers[1]).workspace.folders[0].uri.path,
+    ).toBe("/srv/docs");
+    // The ports the new session was given address the new project as well.
+    expect(
+      server.urls.some((url) => url.includes("/api/files/mkdir?project=docs")),
     ).toBe(true);
   });
 

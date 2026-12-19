@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createWorkspacePort } from "./workspacePort";
 
-const port = createWorkspacePort();
+const port = createWorkspacePort("default");
 
 interface Page {
   /** The workspace-relative paths the search answers. */

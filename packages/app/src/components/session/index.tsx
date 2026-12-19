@@ -17,6 +17,7 @@ import {
   restoreWorkspace,
 } from "../../dock/surface/workspaceRestore";
 import { installGlobalChords } from "../../hotkeys/globalChords";
+import { syncProjectsFromServer } from "../../projects/projectsSync";
 import { FileExplorerPanel } from "../filesystem/FileExplorerPanel";
 import { FileSearchPanel } from "../filesystem/FileSearchPanel";
 import { registerGitPanel } from "../git/registerGitPanel";
@@ -26,12 +27,14 @@ import {
   FileExplorerIcon,
   FileSearchIcon,
   NotebookSurfaceIcon,
+  ProjectsIcon,
   SessionsIcon,
   TerminalSurfaceIcon,
 } from "../icons";
 import { registerInfoPanel } from "../info/registerInfoPanel";
 import { registerProcessPortSections } from "../info/registerProcessPortSections";
 import { registerSnapshotsSection } from "../info/registerSnapshotsSection";
+import { ProjectsPanel } from "../projects/ProjectsPanel";
 import type { ClientOptions, FlowControl } from "../terminal/xterm";
 import { registerExtPanels } from "../vscode/registerExtPanels";
 import { SessionListPanel } from "./SessionListPanel";
@@ -61,6 +64,13 @@ export function registerDefaultSidebarPanels(config: {
     icon: <SessionsIcon />,
     label: "Sessions",
     content: () => <SessionListPanel config={config} />,
+    position: "left",
+  });
+  registerSidebarPanel({
+    id: "projects",
+    icon: <ProjectsIcon />,
+    label: "Projects",
+    content: () => <ProjectsPanel />,
     position: "left",
   });
 
@@ -150,6 +160,11 @@ export function SessionLayout({
     if (restored.current) return;
     restored.current = true;
     void restoreWorkspace(fetchSessionNames);
+    // The project list is device-local, so the first run holds none and a
+    // project that left the server must leave the list: reconcile both once
+    // per boot. A server without the project operations reports the default
+    // project alone.
+    void syncProjectsFromServer().catch(() => undefined);
   }, []);
 
   return <DockShell />;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readdirSync, rmSync } from "node:fs";
+import { copyFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 // Bundles the TypeScript launcher and relay into the layout the Rust
@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 // the extension and runtime files beside the emitted modules.
 import { build } from "esbuild";
 
+const PACKAGE = fileURLToPath(new URL("..", import.meta.url));
 const SERVER = fileURLToPath(new URL("../server/", import.meta.url));
 const ARTIFACT = fileURLToPath(new URL("../../../out-artifacts/vscode", import.meta.url));
 const RELAY = join(SERVER, "relay");
@@ -31,4 +32,10 @@ await build({
   entryPoints: [join(SERVER, "server.ts")],
   outfile: join(ARTIFACT, "server.mjs"),
 });
+
+// The Rust supervisor refuses to start a package directory without these two
+// files beside the launcher.
+for (const name of ["package.json", "product.json"]) {
+  copyFileSync(join(PACKAGE, name), join(ARTIFACT, name));
+}
 

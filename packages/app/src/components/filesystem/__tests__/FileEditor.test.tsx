@@ -20,6 +20,8 @@ import {
   __installLspCatalogForTests,
   __resetLspCatalogForTests,
 } from "../../../models/LspCatalogModel";
+import { projectsApi } from "../../../projects/ProjectsController";
+import { __resetProjectsForTests } from "../../../projects/projectsStore";
 import {
   __resetLspEnablementForTests,
   setLspEnabled,
@@ -58,10 +60,13 @@ describe("FileEditor", () => {
     __resetLspCatalogForTests();
     __resetLspEnablementForTests();
     __resetRevealIntentForTests();
+    localStorage.clear();
+    __resetProjectsForTests();
   });
   afterEach(() => {
     resetKitMonacoCapture();
     cleanup();
+    __resetProjectsForTests();
   });
 
   it("loads text and renders the editor toolbar", async () => {
@@ -129,7 +134,7 @@ describe("FileEditor", () => {
       { path: "src/main.rs", name: "main.rs", folder: false, current: true },
       { path: "src/nested", name: "nested", folder: true, current: false },
     ]);
-    expect(fetchTree).toHaveBeenCalledWith("src");
+    expect(fetchTree).toHaveBeenCalledWith("default", "src");
   });
 
   it("forwards path navigation to the editor breadcrumbs", async () => {
@@ -160,7 +165,7 @@ describe("FileEditor", () => {
     expect(await screen.findByText("File is not UTF-8")).not.toBeNull();
     expect(
       screen.getByRole("link", { name: "Download file" }).getAttribute("href"),
-    ).toBe("/api/files/download?path=image.bin");
+    ).toBe("/api/files/download?project=default&path=image.bin");
   });
 
   it("offers reload and overwrite after a conflict", async () => {
@@ -211,6 +216,57 @@ describe("FileEditor", () => {
     ).not.toBeNull();
     expect(screen.getByRole("button", { name: "Reload" })).not.toBeNull();
     expect(screen.getByRole("button", { name: "Overwrite" })).not.toBeNull();
+  });
+
+  it("reads and saves the file against the active project", async () => {
+    projectsApi.setProjects([
+      { id: "default", alias: "Workspace", path: "/srv/project" },
+      { id: "docs", alias: "Docs", path: "/srv/docs" },
+    ]);
+    projectsApi.chooseProject("docs");
+    const read = stubTextFile();
+    const save = vi.spyOn(fileApi, "saveFileText").mockResolvedValue({
+      path: "src/main.rs",
+      size: 4,
+      mtime: "",
+      etag: "v2",
+    });
+
+    render(<FileEditor path="src/main.rs" />);
+    await screen.findByText("main.rs");
+    expect(read).toHaveBeenCalledWith("docs", "src/main.rs");
+
+    act(() => latestCodeEditorProps()?.onChange?.("next"));
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: "Save" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith("docs", "src/main.rs", "next", "v1"),
+    );
+  });
+
+  it("re-reads the file when the active project changes", async () => {
+    projectsApi.setProjects([
+      { id: "default", alias: "Workspace", path: "/srv/project" },
+      { id: "docs", alias: "Docs", path: "/srv/docs" },
+    ]);
+    projectsApi.chooseProject("default");
+    const read = stubTextFile();
+
+    render(<FileEditor path="src/main.rs" />);
+    await screen.findByText("main.rs");
+    expect(read).toHaveBeenLastCalledWith("default", "src/main.rs");
+
+    act(() => projectsApi.chooseProject("docs"));
+
+    await waitFor(() =>
+      expect(read).toHaveBeenLastCalledWith("docs", "src/main.rs"),
+    );
   });
 });
 

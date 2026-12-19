@@ -6,13 +6,16 @@ import type { HotkeyActionId } from "../../hotkeys/types";
 import { LAYOUT_ANIMATION_MS } from "../layoutAnimation";
 import { type OverlayHost, ShellLayoutModel } from "../models/ShellLayoutModel";
 import { onSidebarPanelRequest } from "../sidebarActions";
-import { loadActivePanels, saveActivePanels } from "../sidebarPersistence";
+import {
+  loadActivePanels,
+  resolveLeftPanel,
+  saveActivePanels,
+} from "../sidebarPersistence";
 import {
   getLeftRailPanels,
   getPanelById,
   getSurfacePanels,
   isSurfacePanel,
-  type SidebarPanelDef,
   visibleRightPanels,
 } from "../surface/SidebarRegistry";
 import {
@@ -229,6 +232,7 @@ function useShellLayoutResult() {
   useEffect(() => {
     return onSidebarPanelRequest(({ side, panelId }) => {
       if (side === "left") {
+        model.setLeftPanel(panelId);
         model.touchHost({ kind: "left" });
         model.setSidebarOpen(true);
         return;
@@ -386,9 +390,12 @@ function useShellLayoutResult() {
     [],
   );
 
-  // The session sidebar's content: the registered sessions panel (the one
-  // left-rail panel; the sidebar hosts it directly).
-  const sessionsPanelDef: SidebarPanelDef | undefined = leftPanels[0];
+  // The session sidebar's content: the left-rail panel the profile selected,
+  // falling back to the first registered one when the id is stale or absent.
+  const leftPanelDef = useMemo(
+    () => resolveLeftPanel(leftPanels, snapshot.leftPanel),
+    [leftPanels, snapshot.leftPanel],
+  );
 
   // The overlay re-resolves its host against live state at render, so a
   // surface switch or a rail toggle while it is open follows through.
@@ -396,7 +403,7 @@ function useShellLayoutResult() {
     if (!snapshot.overlayOpen || snapshot.overlayHost === null) {
       return undefined;
     }
-    if (snapshot.overlayHost.kind === "left") return sessionsPanelDef;
+    if (snapshot.overlayHost.kind === "left") return leftPanelDef;
     const active = activeOfZone(snapshot.overlayHost.zone);
     return active === null ? undefined : getPanelById(active);
   })();
@@ -415,7 +422,7 @@ function useShellLayoutResult() {
       activeSurfaceOfZone(getSurfaceZonesState(), zone);
     let host = model.resolveOverlayHost(model.lastTouchedHost(), zoneActive);
     if (host === null) {
-      if (sessionsPanelDef) {
+      if (leftPanelDef) {
         model.setSidebarOpen(true);
         host = { kind: "left" };
       } else {
@@ -424,7 +431,7 @@ function useShellLayoutResult() {
       }
     }
     model.openOverlay(host);
-  }, [model, sessionsPanelDef]);
+  }, [model, leftPanelDef]);
 
   const closeOverlay = useCallback(() => {
     model.closeOverlay();
@@ -483,11 +490,19 @@ function useShellLayoutResult() {
   // the DockShell destructures it into props of non-memoized children (the
   // same render behavior as before the split), and the individual actions
   // above keep their stable identities.
+  const setLeftPanel = useCallback(
+    (id: string) => {
+      model.setLeftPanel(id);
+    },
+    [model],
+  );
+
   return {
     ...snapshot,
     visibleRight,
     configurableRightPanels,
-    sessionsPanelDef,
+    leftPanels,
+    leftPanelDef,
     overlayContentDef,
     clusterReserve,
     centerHasTab,
@@ -497,6 +512,7 @@ function useShellLayoutResult() {
     // actions
     setSidebarOpen,
     toggleSidebar,
+    setLeftPanel,
     foldSessionsBar,
     unfoldSessionsBar,
     handleToggleSurface,

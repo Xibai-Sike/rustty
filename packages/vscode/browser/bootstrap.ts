@@ -64,8 +64,13 @@ export interface ExtensionHostBootstrapOptions {
   readonly isEnabled: () => boolean;
   /** Where ttyx serves the runtime's scan (`{base}/api/vscode/scan-extensions`). */
   readonly scanUrl: string;
-  /** Where ttyx serves its configured file root (`{base}/api/files/root`). */
-  readonly fileRootUrl: string;
+  /**
+   * Where ttyx serves the workspace root the hosts are initialized with
+   * (`{base}/api/files/root`). A function is read at every bootstrap, so a
+   * client whose root moves between bootstraps — ttyx's active project
+   * changes — addresses the current root.
+   */
+  readonly fileRootUrl: string | (() => string);
   /** Mints each kind's transport; one transport serves one session. */
   readonly transports: HostTransports;
   /** The ports both hosts share, minted for the folders the hosts serve. */
@@ -208,7 +213,11 @@ export function createExtensionHostBootstrap(
 
     let folders: readonly WorkspaceFolder[];
     try {
-      const root = await fetchFileRoot(options.fileRootUrl);
+      const root = await fetchFileRoot(
+        typeof options.fileRootUrl === "function"
+          ? options.fileRootUrl()
+          : options.fileRootUrl,
+      );
       folders = authorFolders(fetched.authority, [{ path: root }]);
     } catch (error) {
       return refuse(kinds, error);

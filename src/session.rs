@@ -7,11 +7,11 @@ use tokio::sync::Notify;
 
 use serde::{Deserialize, Serialize};
 
-use crate::git_service::GitService;
 use crate::line_buf::LineBuf;
 use crate::osc133::{self, Osc133Event};
 use crate::osc7::Osc7Scanner;
 use crate::processes::ProcessRoot;
+use crate::projects::ProjectRegistry;
 use crate::pty::PtyHandle;
 use crate::term::{
     ClientMode, ClipboardRequest, ColorQuery, HistoryRequest, ScreenDiff, ScreenFrame,
@@ -131,6 +131,9 @@ pub struct Session {
     /// Program to spawn instead of the server's default command: a vim file
     /// session names `vim [-R] <abs path>`. `ensure_pty` prefers it.
     pub spawn_argv: Option<Vec<String>>,
+    /// The project the session was created in — the workspace its working
+    /// directory was validated against.
+    pub(crate) project_id: Option<String>,
     /// Set while a deep pager capture is typing scroll keys into this PTY,
     /// so a second capture request is turned away instead of interleaving.
     pub capture_in_progress: AtomicBool,
@@ -192,6 +195,7 @@ impl Session {
             next_conn_id: 0,
             pty: None,
             spawn_argv: None,
+            project_id: None,
             capture_in_progress: AtomicBool::new(false),
             pty_root_pid: None,
             pty_root_start: None,
@@ -607,9 +611,9 @@ impl SessionManager {
     pub fn new(
         scrollback_lines: usize,
         spawn_cwd: Option<String>,
-        git_service: Option<Arc<GitService>>,
+        projects: Option<Arc<ProjectRegistry>>,
     ) -> Arc<Self> {
-        let enricher = Arc::new(SessionMetadataEnricher::new(git_service));
+        let enricher = Arc::new(SessionMetadataEnricher::new(projects));
         let manager = Arc::new(Self {
             sessions: Mutex::new(HashMap::new()),
             scrollback_lines,
@@ -650,6 +654,21 @@ impl SessionManager {
         argv: Option<Vec<String>>,
         cwd_override: Option<String>,
     ) -> bool {
+        self.create_with_argv_cwd_and_project(name, columns, rows, argv, cwd_override, None)
+    }
+
+    /// Like `create_with_argv_and_cwd`, with the project the session was
+    /// created in: the identifier of the workspace the working directory
+    /// was validated against.
+    pub fn create_with_argv_cwd_and_project(
+        &self,
+        name: &str,
+        columns: u16,
+        rows: u16,
+        argv: Option<Vec<String>>,
+        cwd_override: Option<String>,
+        project_id: Option<String>,
+    ) -> bool {
         let mut map = self.sessions.lock().unwrap();
         if map.contains_key(name) {
             return false;
@@ -657,6 +676,7 @@ impl SessionManager {
         let cwd: Option<String> = cwd_override.or_else(|| self.spawn_cwd.clone());
         let mut session = Session::new(name, columns, rows, self.scrollback_lines, cwd.clone());
         session.set_spawn_argv(argv);
+        session.project_id = project_id;
         session.metadata_enricher = Some(self.enricher.clone());
         map.insert(name.to_string(), session);
         // Evaluate the initial Git context for the spawn cwd.
@@ -688,6 +708,13 @@ impl SessionManager {
                 created_at: s.created_at,
             })
             .collect()
+    }
+
+    /// The project a session was created in, when it was created through
+    /// a project-scoped request.
+    pub fn project_of(&self, name: &str) -> Option<String> {
+        let map = self.sessions.lock().unwrap();
+        map.get(name).and_then(|session| session.project_id.clone())
     }
 
     pub fn exists(&self, name: &str) -> bool {
@@ -766,17 +793,19 @@ where
 pub(crate) struct SessionMetadataEnricher {
     runtime: tokio::runtime::Handle,
     sessions: OnceLock<Weak<SessionManager>>,
-    git_service: Option<Arc<GitService>>,
+    /// The registered projects; the Git service of the one that owns the
+    /// session's working directory answers the probe.
+    projects: Option<Arc<ProjectRegistry>>,
     // Latest scheduled probe id per session.
     pending: Mutex<HashMap<String, u64>>,
 }
 
 impl SessionMetadataEnricher {
-    fn new(git_service: Option<Arc<GitService>>) -> Self {
+    fn new(projects: Option<Arc<ProjectRegistry>>) -> Self {
         Self {
             runtime: tokio::runtime::Handle::current(),
             sessions: OnceLock::new(),
-            git_service,
+            projects,
             pending: Mutex::new(HashMap::new()),
         }
     }
@@ -807,8 +836,11 @@ impl SessionMetadataEnricher {
                     _ => return,
                 }
             }
-            let (branch, commit) = match enricher.git_service.as_deref() {
-                Some(service) => service.session_head(Path::new(&cwd)).await,
+            let (branch, commit) = match enricher.projects.as_ref() {
+                Some(projects) => match projects.project_for_path(Path::new(&cwd)).await {
+                    Some(project) => project.git.session_head(Path::new(&cwd)).await,
+                    None => (None, None),
+                },
                 None => (None, None),
             };
             if let Some(sessions) = enricher.sessions.get().and_then(Weak::upgrade) {
@@ -1187,6 +1219,83 @@ mod tests {
         assert_eq!(session.session_metadata.cwd.as_deref(), Some("/before"));
     }
 
+    /// A session whose working directory sits in a second project reports
+    /// that project's branch and commit — not the default project's.
+    #[tokio::test]
+    async fn git_enrichment_follows_the_project_that_owns_the_working_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "ttyx-session-project-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = dir.join("workspace");
+        let second = dir.join("second");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        // Two repositories on different branches: the default project's and
+        // the second project's.
+        for (path, branch) in [(&root, "main"), (&second, "other")] {
+            gix::init(path).unwrap();
+            std::fs::write(path.join("tracked.txt"), "base\n").unwrap();
+            for args in [
+                vec!["config", "user.name", "Test User"],
+                vec!["config", "user.email", "test@example.com"],
+                vec!["add", "tracked.txt"],
+                vec!["commit", "-m", "initial"],
+                vec!["branch", "-M", branch],
+            ] {
+                let output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(path)
+                    .args(&args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+
+        let projects = Some(Arc::new(
+            crate::projects::ProjectRegistry::new(&root, std::path::Path::new("/"), 1024, 1024)
+                .await
+                .unwrap(),
+        ));
+        // Register the second project and start a session inside it.
+        let registered = projects.as_ref().unwrap().register(&second).await.unwrap();
+        let sessions = SessionManager::new(1000, None, projects);
+        sessions.create_with_argv_cwd_and_project(
+            "in-second",
+            80,
+            24,
+            None,
+            Some(second.to_string_lossy().into_owned()),
+            Some(registered.id.clone()),
+        );
+        sessions.with("in-second", |s| {
+            s.attach(Arc::new(Notify::new()), ClientMode::Lazy);
+        });
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let frames = sessions.with("in-second", |s| s.drain(0)).unwrap();
+        let metadata = frames
+            .iter()
+            .find_map(|msg| match msg {
+                ServerMsg::SessionMetadata(metadata) => Some(metadata.clone()),
+                _ => None,
+            })
+            .expect("a session metadata frame");
+        assert_eq!(metadata.git_branch.as_deref(), Some("other"));
+        assert!(metadata.git_commit.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn git_enrichment_broadcasts_on_change_only() {
         let root = std::env::temp_dir().join(format!(
@@ -1220,11 +1329,13 @@ mod tests {
         }
         std::fs::create_dir_all(root.join("src")).unwrap();
 
-        let git_service = Some(Arc::new(
-            crate::git_service::GitService::new(&root).await.unwrap(),
+        let projects = Some(Arc::new(
+            crate::projects::ProjectRegistry::new(&root, std::path::Path::new("/"), 1024, 1024)
+                .await
+                .unwrap(),
         ));
         let sessions =
-            SessionManager::new(1000, Some(root.to_string_lossy().to_string()), git_service);
+            SessionManager::new(1000, Some(root.to_string_lossy().to_string()), projects);
         sessions.create("test", 80, 24);
         sessions.with("test", |s| {
             s.attach(Arc::new(Notify::new()), ClientMode::Lazy);

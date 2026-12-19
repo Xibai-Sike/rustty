@@ -67,19 +67,25 @@ async function attempt<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 /** Every entry a directory holds, across the listing's pages. */
-async function entriesOf(path: string): Promise<readonly FileTreeEntry[]> {
+async function entriesOf(
+  project: string,
+  path: string,
+): Promise<readonly FileTreeEntry[]> {
   const entries: FileTreeEntry[] = [];
   let cursor: string | undefined;
   do {
-    const page = await attempt(() => fetchFileTree(path, { cursor }));
+    const page = await attempt(() => fetchFileTree(project, path, { cursor }));
     entries.push(...page.entries);
     cursor = page.nextCursor;
   } while (cursor);
   return entries;
 }
 
-async function download(path: string): Promise<Uint8Array> {
-  const response = await fetch(createFileDownloadUrl(path));
+async function download(
+  project: string,
+  path: string,
+): Promise<Uint8Array> {
+  const response = await fetch(createFileDownloadUrl(project, path));
   if (!response.ok) {
     let body: { error?: string; message?: string } = {};
     try {
@@ -104,14 +110,23 @@ const parentOf = (path: string): string =>
 const nameOf = (path: string): string =>
   path.slice(parentOf(path) === "" ? 0 : parentOf(path).length + 1);
 
-export function createFileSystemPort(): FileSystemPort {
+/**
+ * The port over one project's file API.
+ *
+ * The project is fixed for the port's lifetime: the extension host's
+ * workspace folder is that project's root, and a folder that did not match
+ * the root the file API resolves against would mis-resolve every document
+ * URI. A project switch ends the host's sessions and bootstraps again with
+ * a new port.
+ */
+export function createFileSystemPort(project: string): FileSystemPort {
   return {
     async stat(path) {
       if (path === "") {
         // The file API reports nothing about the workspace folder itself.
         return { type: "directory", size: 0, ctime: 0, mtime: 0 };
       }
-      const entries = await entriesOf(parentOf(path));
+      const entries = await entriesOf(project, parentOf(path));
       const entry = entries.find(
         (candidate) => candidate.name === nameOf(path),
       );
@@ -129,7 +144,7 @@ export function createFileSystemPort(): FileSystemPort {
     },
 
     async readDirectory(path) {
-      const entries = await entriesOf(path);
+      const entries = await entriesOf(project, path);
       const listed: FileSystemEntry[] = entries.map((entry) => ({
         name: entry.name,
         type: entry.type,
@@ -138,20 +153,20 @@ export function createFileSystemPort(): FileSystemPort {
     },
 
     readFile(path) {
-      return attempt(() => download(path));
+      return attempt(() => download(project, path));
     },
 
     async writeFile(path, content) {
-      await attempt(() => uploadWorkspaceFile(path, content));
+      await attempt(() => uploadWorkspaceFile(project, path, content));
     },
 
     async createDirectory(path) {
-      await attempt(() => createWorkspaceDirectory(path));
+      await attempt(() => createWorkspaceDirectory(project, path));
     },
 
     async delete(path, options: FileSystemDeleteOptions) {
       await attempt(() =>
-        deleteWorkspacePath(path, { recursive: options.recursive }),
+        deleteWorkspacePath(project, path, { recursive: options.recursive }),
       );
     },
   };

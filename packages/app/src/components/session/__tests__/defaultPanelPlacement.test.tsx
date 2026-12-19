@@ -30,9 +30,12 @@ beforeEach(() => {
 });
 
 describe("default sidebar placement (sidebar-placement spec)", () => {
-  test("sessions stays on the left rail", () => {
+  test("sessions and projects are the left rail's panels", () => {
     registerDefaultSidebarPanels(config);
-    expect(getLeftRailPanels().map((p) => p.id)).toEqual(["sessions"]);
+    expect(getLeftRailPanels().map((p) => p.id)).toEqual([
+      "sessions",
+      "projects",
+    ]);
   });
 
   test("info, files, search and git register as right-zone surfaces, info first", () => {

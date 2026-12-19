@@ -88,9 +88,17 @@ pub struct Config {
     #[arg(short = 'I', long)]
     pub index: Option<String>,
 
-    /// Root directory exposed through the workspace file API (default: `$HOME`)
+    /// Root directory exposed through the workspace file API (default: `$HOME`).
+    /// It is also the default project: the workspace a client works in when
+    /// it names no project of its own.
     #[arg(long)]
     pub file_root: Option<PathBuf>,
+
+    /// Directory under which client-registered project roots may live
+    /// (default: `/`). Narrow it to confine the projects a client can add;
+    /// a registered path that resolves outside it is refused.
+    #[arg(long)]
+    pub projects_parent: Option<PathBuf>,
 
     /// Ignore file whose lines are glob patterns pruned from file-watch
     /// events (one pattern per line; blank lines and `#` comments are
@@ -229,6 +237,9 @@ impl Config {
     pub fn apply_runtime_defaults(&mut self) {
         if self.file_root.is_none() {
             self.file_root = Some(default_file_root());
+        }
+        if self.projects_parent.is_none() {
+            self.projects_parent = Some(default_projects_parent());
         }
         if self.vscode_server.is_none() {
             if let Some(static_dir) = self.static_dir.as_ref() {
@@ -879,6 +890,13 @@ fn default_file_root_from(home: Option<std::ffi::OsString>) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// Default area under which client-registered project roots may live. The
+/// whole filesystem, so a client may register any directory; an
+/// administrator narrows it with `--projects-parent`.
+pub fn default_projects_parent() -> PathBuf {
+    PathBuf::from("/")
+}
+
 /// Default snapshot root: `$XDG_DATA_HOME/rustty/snapshots` when set,
 /// `~/.local/share/rustty/snapshots` otherwise, with a temp-dir fallback for
 /// environments where neither variable exists.
@@ -975,6 +993,7 @@ impl Config {
             static_dir: None,
             index: None,
             file_root: None,
+            projects_parent: None,
             ignore_pattern: None,
             file_text_limit: 2 * 1024 * 1024,
             file_upload_limit: 100 * 1024 * 1024,
@@ -1157,6 +1176,17 @@ mod tests {
         config.vscode_server = Some(root.join("server-main.js"));
         assert!(config.vscode_launcher().unwrap_err().contains("loader"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn projects_parent_defaults_to_the_filesystem_root_and_an_explicit_value_wins() {
+        let mut config = Config::try_parse_from(["rustty"]).expect("parse");
+        config.apply_runtime_defaults();
+        assert_eq!(config.projects_parent, Some(PathBuf::from("/")));
+
+        let config = Config::try_parse_from(["rustty", "--projects-parent", "/srv/projects"])
+            .expect("parse");
+        assert_eq!(config.projects_parent, Some(PathBuf::from("/srv/projects")));
     }
 
     #[test]

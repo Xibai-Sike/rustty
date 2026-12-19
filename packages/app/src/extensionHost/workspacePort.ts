@@ -116,7 +116,11 @@ function relativeTo(folder: string, path: string): string | null {
   return path.startsWith(`${folder}/`) ? path.slice(folder.length + 1) : null;
 }
 
-async function exists(folder: string, pattern: string): Promise<boolean> {
+async function exists(
+  project: string,
+  folder: string,
+  pattern: string,
+): Promise<boolean> {
   const segments = segmentsOf(pattern);
   if (segments.length === 0) return false;
   const compiled = segments.map(segmentOf);
@@ -127,7 +131,7 @@ async function exists(folder: string, pattern: string): Promise<boolean> {
 
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
-    const result = await searchWorkspaceFiles(name, folder, {
+    const result = await searchWorkspaceFiles(project, name, folder, {
       limit: PAGE_LIMIT,
       cursor,
     });
@@ -143,13 +147,20 @@ async function exists(folder: string, pattern: string): Promise<boolean> {
   return false;
 }
 
-export function createWorkspacePort(): WorkspacePort {
+/**
+ * The port over one project's file API.
+ *
+ * The project is fixed for the port's lifetime: the extension host's
+ * workspace folder is that project's root, so the search must run against
+ * the same root the workspace names.
+ */
+export function createWorkspacePort(project: string): WorkspacePort {
   return {
     async checkExists(folders, includes) {
       for (const folder of folders) {
         for (const include of includes) {
           for (const pattern of expandBraces(include)) {
-            if (await exists(folder, pattern)) return true;
+            if (await exists(project, folder, pattern)) return true;
           }
         }
       }

@@ -6,6 +6,7 @@ import {
 } from "../components/shell/SessionSidebar";
 import {
   loadActivePanels,
+  resolveLeftPanel,
   resolveSidebarView,
   saveActivePanels,
 } from "../sidebarPersistence";
@@ -228,5 +229,48 @@ describe("sidebarPersistence", () => {
       get: () => original,
       configurable: true,
     });
+  });
+});
+
+describe("the left rail's active panel id", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  test("round-trips through the same key", () => {
+    saveActivePanels({ leftOpen: true, leftWidth: 300, leftPanel: "projects" });
+    expect(loadActivePanels().leftPanel).toBe("projects");
+  });
+
+  test("a profile saved before the rail hosted several panels names none", () => {
+    localStorage.setItem("ttyd-sidebar-active", '{"leftOpen":true}');
+    expect(loadActivePanels().leftPanel).toBeUndefined();
+  });
+
+  test("a non-string or empty id is dropped at read time", () => {
+    localStorage.setItem("ttyd-sidebar-active", '{"leftPanel":42}');
+    expect(loadActivePanels().leftPanel).toBeUndefined();
+    localStorage.setItem("ttyd-sidebar-active", '{"leftPanel":""}');
+    expect(loadActivePanels().leftPanel).toBeUndefined();
+  });
+
+  test("the saved id resolves to the panel it names", () => {
+    const panels = [makePanel("sessions"), makePanel("projects")];
+    expect(resolveLeftPanel(panels, "projects")?.id).toBe("projects");
+  });
+
+  test("a stale id falls back to the first registered panel", () => {
+    const panels = [makePanel("sessions"), makePanel("projects")];
+    expect(resolveLeftPanel(panels, "gone")?.id).toBe("sessions");
+  });
+
+  test("an absent id falls back to the first registered panel", () => {
+    const panels = [makePanel("sessions"), makePanel("projects")];
+    expect(resolveLeftPanel(panels, undefined)?.id).toBe("sessions");
+    expect(resolveLeftPanel(panels, null)?.id).toBe("sessions");
+  });
+
+  test("no registered left-rail panel resolves to nothing", () => {
+    expect(resolveLeftPanel([], "projects")).toBeUndefined();
   });
 });

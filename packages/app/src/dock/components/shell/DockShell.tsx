@@ -18,6 +18,7 @@ import { useShellLayoutController } from "../../controller/ShellLayoutController
 import { HostTabsRow } from "../surface/HostTabsRow";
 import { SurfacePanes } from "../surface/SurfacePanes";
 import { ControlCluster, ControlClusterActions } from "./ControlCluster";
+import { LeftRailSwitcher } from "./LeftRailSwitcher";
 import { SessionSidebar } from "./SessionSidebar";
 
 // No props: the sidebar and the dock are self-contained.
@@ -39,9 +40,8 @@ type Props = Record<string, never>;
 export function DockShell(_props: Props) {
   const shell = useShellLayoutController();
 
-  // The session sidebar's content: the registered sessions panel (the one
-  // left-rail panel; the sidebar hosts it directly).
-  const SidebarContent = shell.sessionsPanelDef?.content;
+  // The session sidebar's content: the left-rail panel the profile selected.
+  const SidebarContent = shell.leftPanelDef?.content;
 
   // The narrow-drawer content: the overlay re-resolves its host against live
   // state at render, so a surface switch or a rail toggle while it is open
@@ -59,7 +59,16 @@ export function DockShell(_props: Props) {
           onWidthChange={shell.handleSidebarWidthChange}
           peek={shell.peek}
         >
-          {SidebarContent ? <SidebarContent /> : null}
+          <div className="flex h-full min-h-0 flex-col">
+            <LeftRailSwitcher
+              panels={shell.leftPanels}
+              activeId={shell.leftPanelDef?.id}
+              onSelect={shell.setLeftPanel}
+            />
+            <div className="flex min-h-0 flex-1 flex-col">
+              {SidebarContent ? <SidebarContent /> : null}
+            </div>
+          </div>
         </SessionSidebar>
       }
       // The persistent cluster overlays the sidebar's reserved top strip;
