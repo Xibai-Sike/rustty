@@ -16,6 +16,11 @@ vi.mock("../../../dock/sessionActions", () => ({
   openTerminalSession: vi.fn(),
   dropTerminalSession: vi.fn(),
 }));
+vi.mock("../../../settings/settingsIntents", () => ({
+  requestSettingsOpen: vi.fn(),
+}));
+
+import { requestSettingsOpen } from "../../../settings/settingsIntents";
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -189,11 +194,11 @@ describe("WorkspacePanel", () => {
 
     render(<WorkspacePanel />);
 
-    const core = await screen.findByRole("list", { name: "Sessions in Core" });
+    const core = await screen.findByRole("group", { name: "Sessions in Core" });
     expect(within(core).getByText("core-shell")).toBeTruthy();
     expect(within(core).queryByText("docs-shell")).toBeNull();
 
-    const docs = screen.getByRole("list", { name: "Sessions in Docs" });
+    const docs = screen.getByRole("group", { name: "Sessions in Docs" });
     expect(within(docs).getByText("docs-shell")).toBeTruthy();
   });
 
@@ -213,7 +218,7 @@ describe("WorkspacePanel", () => {
 
     render(<WorkspacePanel />);
 
-    const trailing = await screen.findByRole("list", {
+    const trailing = await screen.findByRole("group", {
       name: "Sessions with no project",
     });
     expect(within(trailing).getByText("loose-shell")).toBeTruthy();
@@ -225,115 +230,124 @@ describe("WorkspacePanel", () => {
     ).toBeTruthy();
   });
 
-  test("a project that owns no session shows its header with no rows", async () => {
+  test("a project that owns no session shows an empty place under its row", async () => {
     seedProjects();
     stubServer({ sessions: [] });
 
     render(<WorkspacePanel />);
 
     expect(await screen.findByText("Core")).toBeTruthy();
-    expect(screen.queryByRole("list", { name: "Sessions in Core" })).toBeNull();
+    const core = screen.getByRole("group", { name: "Sessions in Core" });
+    expect(within(core).getByText("No sessions")).toBeTruthy();
   });
 
-  test("an accepted addition registers the path on the server and joins the panel", async () => {
-    seedProjects();
-    const server = stubServer();
-    render(<WorkspacePanel />);
-    await screen.findByText("Docs");
-
-    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
-    fireEvent.change(screen.getByLabelText("Project alias"), {
-      target: { value: "Other" },
-    });
-    fireEvent.change(screen.getByLabelText("Project path"), {
-      target: { value: "/srv/other" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Add" }));
-
-    expect(await screen.findByText("Other")).toBeTruthy();
-    expect(screen.getByText("/srv/other")).toBeTruthy();
-    const post = server.calls.find((call) => call.method === "POST");
-    expect(post?.url).toBe("/api/projects");
-    expect(JSON.parse(post?.body ?? "{}")).toEqual({ path: "/srv/other" });
-  });
-
-  test("a refused addition shows the server's reason and adds no project", async () => {
+  test("renders workspaces and sessions as a two-level tree", async () => {
     seedProjects();
     stubServer({
-      registerStatus: 403,
-      registerBody: {
-        error: "permission_denied",
-        message: "The path is outside the permitted parent.",
-      },
+      sessions: [
+        {
+          name: "core-shell",
+          state: "running",
+          connections: 0,
+          created_at: now(),
+          project: "default",
+        },
+        {
+          name: "loose-shell",
+          state: "running",
+          connections: 0,
+          created_at: now(),
+          project: null,
+        },
+      ],
     });
+
     render(<WorkspacePanel />);
-    await screen.findByText("Docs");
+    await screen.findByText("core-shell");
 
-    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
-    fireEvent.change(screen.getByLabelText("Project path"), {
-      target: { value: "/etc" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    const tree = screen.getByRole("tree", { name: "Projects" });
+    const items = within(tree).getAllByRole("treeitem");
+    const itemContaining = (text: string) =>
+      items.find((item) => within(item).queryByText(text)) as HTMLElement;
+    const core = itemContaining("Core");
+    expect(core.getAttribute("aria-level")).toBe("1");
+    expect(core.getAttribute("aria-expanded")).toBe("true");
+    expect(core.getAttribute("aria-selected")).toBe("true");
 
-    const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toBe("The path is outside the permitted parent.");
-    expect(screen.queryByText("/etc")).toBeNull();
+    // Sessions sit one level under their workspace, inside its group.
+    expect(
+      within(screen.getByRole("group", { name: "Sessions in Core" })).getByRole(
+        "treeitem",
+      ),
+    ).toBe(itemContaining("core-shell"));
+    expect(itemContaining("core-shell").getAttribute("aria-level")).toBe("2");
+
+    expect(itemContaining("No project").getAttribute("aria-level")).toBe("1");
+    expect(itemContaining("loose-shell").getAttribute("aria-level")).toBe("2");
   });
 
-  test("renaming changes the alias the group shows", async () => {
+  test("arrow keys walk the rows and Left and Right fold a workspace", async () => {
+    seedProjects(["project-1"]);
+    stubServer({
+      sessions: [
+        {
+          name: "core-shell",
+          state: "running",
+          connections: 0,
+          created_at: now(),
+          project: "default",
+        },
+      ],
+    });
+
+    render(<WorkspacePanel />);
+    await screen.findByText("core-shell");
+
+    const tree = screen.getByRole("tree", { name: "Projects" });
+    const row = (text: string) =>
+      within(tree)
+        .getAllByRole("treeitem")
+        .find((item) => within(item).queryByText(text)) as HTMLElement;
+
+    // One tab stop for the whole tree, on its first row.
+    expect(row("Core").tabIndex).toBe(0);
+    expect(row("core-shell").tabIndex).toBe(-1);
+
+    row("Core").focus();
+    fireEvent.keyDown(tree, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(row("core-shell"));
+    expect(row("core-shell").tabIndex).toBe(0);
+    expect(row("Core").tabIndex).toBe(-1);
+
+    fireEvent.keyDown(tree, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(row("Docs"));
+
+    expect(row("Docs").getAttribute("aria-expanded")).toBe("false");
+    fireEvent.keyDown(tree, { key: "ArrowRight" });
+    expect(row("Docs").getAttribute("aria-expanded")).toBe("true");
+    expect(
+      screen.getByRole("group", { name: "Sessions in Docs" }),
+    ).toBeTruthy();
+
+    fireEvent.keyDown(tree, { key: "ArrowLeft" });
+    expect(row("Docs").getAttribute("aria-expanded")).toBe("false");
+    expect(
+      screen.queryByRole("group", { name: "Sessions in Docs" }),
+    ).toBeNull();
+  });
+
+  test("the header's manage button opens Settings on the Files section", async () => {
     seedProjects();
     stubServer();
     render(<WorkspacePanel />);
     await screen.findByText("Docs");
 
-    fireEvent.click(screen.getByRole("button", { name: "Rename Docs" }));
-    fireEvent.change(screen.getByLabelText("Alias for Docs"), {
-      target: { value: "Handbook" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Manage workspaces" }));
 
-    expect(await screen.findByText("Handbook")).toBeTruthy();
-    expect(screen.queryByText("Docs")).toBeNull();
-    // The path is untouched: an alias is presentation only.
-    expect(screen.getByText("/srv/docs")).toBeTruthy();
-  });
-
-  test("a removed project's sessions keep running in the trailing group", async () => {
-    seedProjects();
-    const server = stubServer({
-      sessions: [
-        {
-          name: "docs-shell",
-          state: "running",
-          connections: 0,
-          created_at: now(),
-          project: "project-1",
-        },
-      ],
-    });
-    render(<WorkspacePanel />);
-    await screen.findByText("Docs");
-
-    fireEvent.click(screen.getByRole("button", { name: "Remove Docs" }));
-
-    await waitFor(() => expect(screen.queryByText("Docs")).toBeNull());
-    expect(
-      server.calls.some(
-        (call) =>
-          call.method === "DELETE" && call.url === "/api/projects/project-1",
-      ),
-    ).toBe(true);
-    const trailing = screen.getByRole("list", {
-      name: "Sessions with no project",
-    });
-    expect(within(trailing).getByText("docs-shell")).toBeTruthy();
-    // No session was deleted: the group left, the session stayed.
-    expect(
-      server.calls.some(
-        (call) =>
-          call.method === "DELETE" && call.url.startsWith("/api/sessions/"),
-      ),
-    ).toBe(false);
+    expect(requestSettingsOpen).toHaveBeenCalledWith("files");
+    // Adding, aliasing and removing a workspace live there, not in the panel.
+    expect(screen.queryByRole("button", { name: "Rename Docs" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove Docs" })).toBeNull();
   });
 
   test("choosing a project makes it the active one", async () => {
@@ -365,7 +379,7 @@ describe("WorkspacePanel", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
 
-    const docs = await screen.findByRole("list", { name: "Sessions in Docs" });
+    const docs = await screen.findByRole("group", { name: "Sessions in Docs" });
     expect(within(docs).getByText("docs-work")).toBeTruthy();
     const post = server.calls.find(
       (call) => call.method === "POST" && call.url.startsWith("/api/sessions"),

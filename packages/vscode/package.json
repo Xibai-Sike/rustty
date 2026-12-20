@@ -15,13 +15,14 @@
     }
   },
   "scripts": {
-    "build": "npm run build:server && npm run build:relay && npm run build:pipe && npm run build:facade",
+    "build": "npm run build:server && npm run build:relay && npm run build:pipe && npm run build:gallery && npm run build:facade",
     "build:common": "node scripts/build-common.mjs",
     "build:protocol": "pnpm --filter @ttyx/vscode-protocol build",
     "build:server": "node scripts/build-server.mjs",
     "build:facade": "node scripts/build-facade.mjs",
     "build:relay": "node scripts/build-relay.mjs",
     "build:pipe": "node scripts/build-pipe.mjs",
+    "build:gallery": "node scripts/build-gallery.mjs",
     "typecheck": "tsc --noEmit && tsc --noEmit -p browser/tsconfig.json",
     "test:browser": "vitest run --root browser",
     "start": "npm run build:protocol && node scripts/build-common.mjs && node scripts/build-server.mjs && node scripts/build-facade.mjs && node server/server.mjs",

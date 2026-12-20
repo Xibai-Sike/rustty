@@ -145,6 +145,21 @@ backend, installs files, and restarts it; restart resets the five-attempt
 crash-recovery budget. Status remains available when disabled or failed.
 Stopping ttyx with `SIGTERM` or `SIGINT` terminates and reaps its backend.
 
+`--vscode-gallery-url <URL>` names the extension registry the gallery reads; it
+defaults to `https://open-vsx.org` and must be an http(s) URL. The gallery
+routes use the same authentication and base path:
+`GET /api/vscode/gallery/search`,
+`GET /api/vscode/gallery/extensions/<namespace>/<name>[/<version>]`,
+`GET /api/vscode/gallery/icon?path=<registry-relative path>`,
+`POST /api/vscode/extensions/install`, and
+`POST /api/vscode/extensions/uninstall`. A read answers what the registry
+listed, each row saying whether ttyx can run the extension; a mutation travels
+the supervisor's own channel, so it cannot race a re-sync or a restart, and it
+answers one outcome per extension. A stopped or unconfigured backend reports a
+reason and asks the runtime nothing. Installs come from the registry only, are
+capped and checked against the hash it publishes, and are not signature
+verified.
+
 For standalone launcher testing:
 
 ```bash

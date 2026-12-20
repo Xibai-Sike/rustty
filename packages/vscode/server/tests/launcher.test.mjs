@@ -905,3 +905,34 @@ test("entrypoint help and invalid arguments run from an unrelated cwd without im
   assert.equal(invalid.code, 1);
   assert.match(invalid.errors, /Unknown argument/);
 });
+
+test("the gallery registry flag is a server-mode http(s) URL", () => {
+  const server = parseArguments([
+    "--bind-addr",
+    "127.0.0.1:0",
+    ...directories,
+    "--gallery-url",
+    "https://open-vsx.org",
+  ]);
+  assert.equal(server.mode, "server");
+  assert.equal(server.options["gallery-url"], "https://open-vsx.org");
+  for (const argv of [
+    [
+      ...directories,
+      "--bind-addr",
+      "127.0.0.1:1234",
+      "--gallery-url",
+      "ftp://registry.example",
+    ],
+    [
+      ...directories,
+      "--bind-addr",
+      "127.0.0.1:1234",
+      "--gallery-url",
+      "not a url",
+    ],
+    [...directories, "--list-extensions", "--gallery-url", "https://open-vsx.org"],
+    [...directories, "--write-facade", "--gallery-url", "https://open-vsx.org"],
+  ])
+    assert.throws(() => parseArguments(argv), Error, JSON.stringify(argv));
+});

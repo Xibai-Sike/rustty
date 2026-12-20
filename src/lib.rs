@@ -1133,6 +1133,7 @@ mod tests {
             vscode_server_port: 0,
             vscode_lsp_port: 0,
             browser_extension_host: false,
+            vscode_gallery_url: crate::config::DEFAULT_GALLERY_URL.to_string(),
             command: vec![],
         }
     }

@@ -1,4 +1,4 @@
-import { Button, Icon } from "@ttyx/ui-kit";
+import { Button, cn, Icon } from "@ttyx/ui-kit";
 import { useEffect, useState } from "react";
 
 import type { Session } from "../../models/SessionModel";
@@ -40,18 +40,29 @@ function StatusDot({ state }: { state: Session["state"] }) {
 interface Props {
   session: Session;
   active: boolean;
+  /** The row's key in the tree's keyboard cursor. */
+  treeKey: string;
+  /** Whether the row is the tree's single tab stop. */
+  focused: boolean;
   onSelect: (name: string) => void;
   onDelete: (name: string) => void;
 }
 
 /**
- * One session inside a project group.
+ * One session row, nested one level under its workspace in the tree.
  *
- * The row renders its actions rather than gating them behind hover: the
- * kit's `HoverActionRow` suppresses its actions slot, so a session's delete
- * action would be unreachable through it.
+ * The kit's `HoverActionRow` suppresses its actions slot, so the row fades
+ * its own delete action in itself — on hover, while a child has focus, and
+ * always on touch screens — and keeps it in the tab order.
  */
-export function SessionRow({ session, active, onSelect, onDelete }: Props) {
+export function SessionRow({
+  session,
+  active,
+  treeKey,
+  focused,
+  onSelect,
+  onDelete,
+}: Props) {
   const [armed, setArmed] = useState(false);
 
   // An armed delete stands down on its own, so a stray first click never
@@ -63,11 +74,22 @@ export function SessionRow({ session, active, onSelect, onDelete }: Props) {
   }, [armed]);
 
   return (
-    <li className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-interactive-hover">
+    <li
+      role="treeitem"
+      aria-level={2}
+      aria-selected={active}
+      data-tree-key={treeKey}
+      tabIndex={focused ? 0 : -1}
+      className={cn(
+        "group/session-row flex items-center gap-2 rounded-md px-2 py-1 hover:bg-interactive-hover",
+        "outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--interactive-focus-ring)]",
+        active && "bg-interactive-selection hover:bg-interactive-selection",
+      )}
+    >
       <StatusDot state={session.state} />
       <button
         type="button"
-        className={`min-w-0 flex-1 truncate text-left ${active ? "font-medium" : ""}`}
+        className={`min-w-0 flex-1 truncate text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--interactive-focus-ring)] ${active ? "font-medium" : ""}`}
         aria-current={active ? "true" : undefined}
         title={session.name}
         onClick={() => onSelect(session.name)}
@@ -111,6 +133,7 @@ export function SessionRow({ session, active, onSelect, onDelete }: Props) {
           size="xs"
           variant="ghost"
           aria-label={`Delete session ${session.name}`}
+          className="opacity-0 transition-opacity duration-150 ease-out group-hover/session-row:opacity-100 group-focus-within/session-row:opacity-100 [@media(hover:none)]:opacity-100 motion-reduce:transition-none"
           onClick={() => setArmed(true)}
         >
           <Icon name="delete-bin-6" />

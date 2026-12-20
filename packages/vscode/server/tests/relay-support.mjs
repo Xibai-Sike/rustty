@@ -86,6 +86,7 @@ export function createFixtureRuntime(options = {}) {
     refuseUpgrade = false,
     refuseManagement = false,
     exthostDispatch = () => undefined,
+    managementAnswer = null,
   } = options;
   const connections = [];
   const managementCalls = [];
@@ -111,7 +112,14 @@ export function createFixtureRuntime(options = {}) {
     profiles: { all: [], profile: null },
   });
 
-  function answer(channelName, name) {
+  // A caller answers the channels the fixture itself does not speak — the
+  // `extensions` channel, for one — by returning a value, or by throwing,
+  // which the fixture turns into the protocol's failure reply.
+  function answer(channelName, name, body) {
+    if (managementAnswer) {
+      const handled = managementAnswer(channelName, name, body);
+      if (handled !== undefined) return handled;
+    }
     if (
       channelName === "remoteextensionsenvironment" &&
       name === "getEnvironmentData"
@@ -138,12 +146,25 @@ export function createFixtureRuntime(options = {}) {
       if (!Array.isArray(header) || header[0] !== 100) return;
       const [, id, channelName, name] = header;
       managementCalls.push({ kind: "call", channelName, name, argument: body });
-      wire.send(
-        Buffer.concat([
-          serialize([201, id]),
-          serialize(answer(channelName, name, body)),
-        ]),
-      );
+      try {
+        wire.send(
+          Buffer.concat([
+            serialize([201, id]),
+            serialize(answer(channelName, name, body)),
+          ]),
+        );
+      } catch (error) {
+        wire.send(
+          Buffer.concat([
+            serialize([202, id]),
+            serialize({
+              message: String(error?.message ?? error),
+              name: error?.name ?? "Error",
+              stack: [String(error?.stack ?? "")],
+            }),
+          ]),
+        );
+      }
     });
   }
 

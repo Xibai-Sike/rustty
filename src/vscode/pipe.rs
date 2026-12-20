@@ -213,6 +213,7 @@ mod tests {
             vsix_dir: None,
             install_results: Vec::new(),
             browser_extension_host: opt_in,
+            gallery_url: crate::config::DEFAULT_GALLERY_URL.to_string(),
         };
         let app = crate::build_app_with_manager(config, Arc::new(Manager::stub(status)))
             .await

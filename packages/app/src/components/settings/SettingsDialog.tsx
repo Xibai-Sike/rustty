@@ -242,7 +242,8 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{
     id: "files",
     label: "Files",
     group: "Workspace",
-    description: "Where new surfaces open and which editor takes each suffix.",
+    description:
+      "Workspaces, where new surfaces open, and which editor takes each suffix.",
   },
   {
     id: "lsp",

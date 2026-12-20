@@ -468,6 +468,7 @@ mod tests {
             vsix_dir: None,
             install_results: Vec::new(),
             browser_extension_host: false,
+            gallery_url: crate::config::DEFAULT_GALLERY_URL.to_string(),
         }
     }
 

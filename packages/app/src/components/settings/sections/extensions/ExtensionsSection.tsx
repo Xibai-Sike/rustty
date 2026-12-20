@@ -7,6 +7,15 @@ import {
   extensionHostExtensionsRoot,
 } from "../../../../extensionHost/hostSessions";
 import { type ExtensionRoots, extensionDisplay } from "./extensionDisplay";
+import { MarketplaceView } from "./MarketplaceView";
+
+/** What the section shows: what is installed, and what the registry lists. */
+const VIEWS = [
+  { value: "installed", label: "Installed" },
+  { value: "marketplace", label: "Marketplace" },
+] as const;
+
+type View = (typeof VIEWS)[number]["value"];
 
 /** The partition's kinds, under the names the dialog gives them. */
 const KIND_TABS = [
@@ -61,9 +70,9 @@ function ExtensionRow({
 
 /**
  * Settings → Extensions: the installed extensions the server's scan reported,
- * under a browser tab and a node tab (task 5.1). The list is the hosts' own
- * scan, so it names exactly what they were initialized with — the section
- * never scans on its own account.
+ * under a browser tab and a node tab, beside the marketplace the registry
+ * lists. The installed list is the hosts' own scan, so it names exactly what
+ * they were initialized with — the section never scans on its own account.
  *
  * Opening it asks for a scan only when none was obtained and none was refused:
  * the hosts scan at app start while the opt-in is on, and with it off the
@@ -77,6 +86,7 @@ function ExtensionRow({
 export function ExtensionsSection() {
   const hosts = appExtensionHosts();
   const state = useSyncExternalStore(hosts.subscribe, hosts.state, hosts.state);
+  const [view, setView] = useState<View>("installed");
   const [tab, setTab] = useState<KindTab>("worker");
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: opening the section is the only trigger; a state change must not ask again
@@ -87,8 +97,6 @@ export function ExtensionsSection() {
     }
   }, []);
 
-  const partition = state.partition;
-
   return (
     <div className="ttyd-settings__section" data-testid="settings-extensions">
       <header className="ttyd-settings__section-head">
@@ -96,12 +104,73 @@ export function ExtensionsSection() {
           <h3 className="ttyd-settings__section-label">Extensions</h3>
           <p className="ttyd-settings__hint">
             Installed on this ttyx server, listed by the kind that hosts them.
-            Extensions are server configuration, so they are added by the
-            operator rather than in this dialog.
+            The marketplace installs and removes extensions from the registry
+            this server is configured with.
           </p>
         </div>
       </header>
 
+      <Tabs
+        value={view}
+        onValueChange={(value) =>
+          setView(value === "marketplace" ? "marketplace" : "installed")
+        }
+        aria-label="Extensions views"
+      >
+        {VIEWS.map(({ value, label }) => (
+          <Tab
+            key={value}
+            id={`extensions-view-${value}`}
+            value={value}
+            aria-controls={`extensions-view-panel-${value}`}
+          >
+            {label}
+          </Tab>
+        ))}
+      </Tabs>
+
+      {view === "marketplace" ? (
+        <div
+          role="tabpanel"
+          id="extensions-view-panel-marketplace"
+          aria-labelledby="extensions-view-marketplace"
+          data-testid="extensions-view-marketplace"
+        >
+          <MarketplaceView />
+        </div>
+      ) : (
+        <div
+          role="tabpanel"
+          id="extensions-view-panel-installed"
+          aria-labelledby="extensions-view-installed"
+          data-testid="extensions-view-installed"
+        >
+          <InstalledView
+            state={state}
+            tab={tab}
+            setTab={setTab}
+            hosts={hosts}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InstalledView({
+  state,
+  tab,
+  setTab,
+  hosts,
+}: {
+  state: ReturnType<ReturnType<typeof appExtensionHosts>["state"]>;
+  tab: KindTab;
+  setTab: (tab: KindTab) => void;
+  hosts: ReturnType<typeof appExtensionHosts>;
+}) {
+  const partition = state.partition;
+  return (
+    <>
       {state.unavailable !== null ? (
         <div
           className="ttyd-settings__catalog-unavailable"
@@ -201,6 +270,6 @@ export function ExtensionsSection() {
           ) : null}
         </>
       )}
-    </div>
+    </>
   );
 }

@@ -1,13 +1,8 @@
-use super::{builtin_extensions_dir, ServerState, BUILTIN_ROOT, GLOBAL_ROOT};
+use super::{builtin_extensions_dir, loopback, ServerState, BUILTIN_ROOT, GLOBAL_ROOT};
 use crate::{AppState, Config};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::timeout,
-};
 
 /// The launcher's own route that answers the runtime's extension scan.
 const SCAN_ROUTE: &str = "/scan-extensions";
@@ -33,11 +28,11 @@ pub(crate) async fn scan(state: &AppState) -> Result<Value, String> {
     let Some(base_url) = status.base_url.clone() else {
         return Err("the VS Code server reports no address to scan".into());
     };
-    let (code, body) = timeout(SCAN_TIMEOUT, fetch(&base_url))
+    let reply = loopback::request(&base_url, "GET", SCAN_ROUTE, None, SCAN_LIMIT, SCAN_TIMEOUT)
         .await
-        .map_err(|_| "the extension scan timed out".to_string())??;
-    if code != 200 {
-        let reason = serde_json::from_slice::<Value>(&body)
+        .map_err(|error| format!("the extension scan failed: {error}"))?;
+    if reply.status != 200 {
+        let reason = serde_json::from_slice::<Value>(&reply.body)
             .ok()
             .and_then(|answer| {
                 answer
@@ -45,10 +40,10 @@ pub(crate) async fn scan(state: &AppState) -> Result<Value, String> {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
-            .unwrap_or_else(|| format!("the server answered {code}"));
+            .unwrap_or_else(|| format!("the server answered {}", reply.status));
         return Err(format!("the extension scan failed: {reason}"));
     }
-    let scan: Value = serde_json::from_slice(&body)
+    let scan: Value = serde_json::from_slice(&reply.body)
         .map_err(|error| format!("the VS Code server answered an unreadable scan: {error}"))?;
     let object = scan
         .as_object()
@@ -156,89 +151,6 @@ fn rooted(extensions: &mut Value, roots: &[Root]) {
     }
 }
 
-async fn fetch(base_url: &str) -> Result<(u16, Vec<u8>), String> {
-    let (host, port) = address(base_url)?;
-    let mut socket = TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|error| format!("cannot reach the VS Code server: {error}"))?;
-    let request = format!(
-        "GET {SCAN_ROUTE} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    );
-    socket
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|error| format!("cannot request the extension scan: {error}"))?;
-    let mut raw = Vec::new();
-    socket
-        .take(SCAN_LIMIT)
-        .read_to_end(&mut raw)
-        .await
-        .map_err(|error| format!("cannot read the extension scan: {error}"))?;
-    response(&raw)
-}
-
-fn address(base_url: &str) -> Result<(String, u16), String> {
-    let unsupported = || format!("unsupported VS Code server address: {base_url}");
-    let authority = base_url.strip_prefix("http://").ok_or_else(unsupported)?;
-    let (host, port) = authority.rsplit_once(':').ok_or_else(unsupported)?;
-    let port = port.parse::<u16>().map_err(|_| unsupported())?;
-    Ok((host.to_string(), port))
-}
-
-fn response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let split = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or("the VS Code server answered no headers")?;
-    let head = String::from_utf8_lossy(&raw[..split]).to_string();
-    let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap_or_default();
-    let code = status
-        .split_ascii_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("the VS Code server answered an unreadable status: {status}"))?;
-    let chunked = lines.any(|line| {
-        let (name, value) = line.split_once(':').unwrap_or((line, ""));
-        name.trim().eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-    });
-    let body = &raw[split + 4..];
-    Ok((
-        code,
-        if chunked {
-            decode(body)?
-        } else {
-            body.to_vec()
-        },
-    ))
-}
-
-fn decode(mut rest: &[u8]) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    loop {
-        let end = rest
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or("the VS Code server sent a truncated chunked scan")?;
-        let size = std::str::from_utf8(&rest[..end])
-            .ok()
-            .and_then(|line| {
-                usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).ok()
-            })
-            .ok_or("the VS Code server sent an unreadable chunk size")?;
-        rest = &rest[end + 2..];
-        if size == 0 {
-            return Ok(body);
-        }
-        if rest.len() < size + 2 {
-            return Err("the VS Code server sent a truncated chunk".into());
-        }
-        body.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +164,7 @@ mod tests {
         path::PathBuf,
         sync::{Arc, Mutex},
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tower::ServiceExt;
 
@@ -317,6 +230,7 @@ mod tests {
             vsix_dir: None,
             install_results: Vec::new(),
             browser_extension_host: false,
+            gallery_url: crate::config::DEFAULT_GALLERY_URL.to_string(),
         }
     }
 

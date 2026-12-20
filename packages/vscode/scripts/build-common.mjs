@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { transform } from "esbuild";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const DIRECTORIES = ["common", "server/relay", "server/pipe"];
+const DIRECTORIES = ["common", "server/relay", "server/pipe", "server/gallery"];
 const FILES = [{ source: "server/server.ts", output: "server/server.mjs" }];
 
 async function emit(source, output) {

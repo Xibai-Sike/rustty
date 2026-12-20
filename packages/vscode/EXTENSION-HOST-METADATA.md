@@ -114,6 +114,8 @@ ttyx terminates and reaps the child and its process group.
 |---|---|
 | `GET http://127.0.0.1:65535/healthz` | `200 ok` (503 until runtime initialization completes) |
 | `GET http://127.0.0.1:65535/` | `404` — the runtime serves no root document |
+| `GET http://127.0.0.1:65535/scan-extensions` | The runtime's own extension scan (section 12) |
+| `GET http://127.0.0.1:65535/gallery/…` | The configured registry's gallery (section 13) |
 
 The listener is bound to a literal loopback address only (`127.0.0.1` or
 `[::1]`); the port range is 0–65535, with 0 selecting an available port. The
@@ -416,3 +418,222 @@ scanning, an unauthenticated request and a failed scan; the launcher's own
 `server/tests/scan-route.test.mjs` asserts the payload shape and that no
 extension-host connection is opened.
 
+## 13. Extension gallery routes
+
+Added by change `add-extension-marketplace`. The gallery routes read the
+extension registry the launcher was started with — `--gallery-url <http(s) URL>`,
+which ttyx passes from its own configuration. The three read routes below answer
+from the registry alone: no management connection is opened and no extension-host
+session starts. The two mutations are described in section 14. Without the flag
+every gallery route reports that no registry is configured.
+
+| Route | Answers |
+|---|---|
+| `GET /gallery/search?query=&offset=&size=&sortBy=` | One page of the registry's search results |
+| `GET /gallery/extensions/{namespace}/{name}[/{version}]` | One extension's detail; the version defaults to the registry's latest |
+| `GET /gallery/icon?path=<registry-relative path>` | An icon's bytes, from a path under the registry |
+
+`offset` is 0–10000 and `size` is 1–50, both defaulting to 0 and 25; `sortBy` is
+one of `relevance`, `downloadCount`, `rating` and `timestamp`, and is omitted
+when absent. `query` is truncated at 200 characters.
+
+ttyx proxies the same three reads behind its own credential and base path:
+`GET {base}/api/vscode/gallery/search`,
+`GET {base}/api/vscode/gallery/extensions/<namespace>/<name>[/<version>]` and
+`GET {base}/api/vscode/gallery/icon?path=…`. The proxy passes the launcher's
+status and `{ error, message }` body through, apart from a status the
+launcher's routes never answer, which becomes `502`.
+
+### Payload
+
+```json
+{
+  "registry": "https://open-vsx.org",
+  "offset": 0,
+  "totalSize": 595,
+  "extensions": [
+    {
+      "id": "redhat.java",
+      "namespace": "redhat",
+      "name": "java",
+      "version": "1.60.2026121908",
+      "displayName": "Language Support for Java(TM) by Red Hat",
+      "description": "Java Linting, Intellisense, formatting, …",
+      "publisher": "redhat",
+      "publisherDisplayName": "Red Hat",
+      "verified": true,
+      "downloadCount": 49775071,
+      "averageRating": 5,
+      "timestamp": "2026-12-19T08:15:38.281422Z",
+      "iconPath": "/api/redhat/java/1.60.2026121908/file/icon.png",
+      "deprecated": false,
+      "license": "EPL-2.0",
+      "categories": ["Programming Languages"],
+      "tags": ["java"],
+      "runnable": false,
+      "compatible": true,
+      "engineRange": "^1.106.0",
+      "dependencies": ["redhat.vscode-xml"]
+    }
+  ]
+}
+```
+
+The detail route answers `{ "registry": …, "extension": { … } }` with the same
+entry shape. An entry never carries the archive's location: a client installs by
+identifier, and the launcher resolves the download itself.
+
+The three facts at the end of an entry are read from the extension's own
+manifest, which the registry serves beside the archive:
+
+- `runnable` is `true` when the manifest declares a `browser` entry point — the
+  rule ttyx's own host applies — `false` when it declares none, and `null` when
+  the manifest could not be read.
+- `compatible` is `true` when the manifest declares no `engines.vscode` or
+  declares a range that covers the runtime version (the version in the runtime's
+  `product.json`), `false` when the range does not, and `null` when either side
+  cannot be read.
+- `dependencies` is the manifest's `extensionDependencies`.
+
+A search row whose detail the registry does not answer is still listed, with
+unknown facts. Manifests are cached per identifier and version, so a row asked
+for twice costs one read.
+
+### Confinement
+
+The launcher requests only locations under the configured registry base, and
+only the registry's own redirects are followed — at most five hops, to `http`
+or `https` alone. A version's hash is not a field of the detail but a `.sha256`
+file the detail names; the launcher reads that file, capped at 4 KiB, and
+caches the digest per identifier and version. A location the registry names off that base is dropped rather
+than fetched, so a row loses an icon or an archive instead of the launcher
+reaching somewhere it was not pointed at. The icon route takes a registry
+relative path: an absolute URL, a protocol-relative path and a path outside a
+configured base path are all refused. Answers are capped — 4 MiB for JSON and
+2 MiB for an icon — and an icon must answer with an image content type.
+
+### Refusals
+
+- `503` with `{ "error": "gallery_not_configured" }` when no `--gallery-url`
+  was given, and the launcher's own `503 not ready` until the runtime has
+  finished initializing.
+- `405` with `Allow: GET` for any other method.
+- `400` with `gallery_bad_request` for an unusable `size`, `offset`, `sortBy`,
+  icon `path` or detail path; `gallery_location_refused` for a path that leaves
+  the registry; `gallery_bad_identifier` and `gallery_bad_version` for an
+  identifier or version that is not one.
+- `404` with `gallery_not_found` for an unknown gallery path and for an
+  extension the registry does not have.
+- `502` with `gallery_unreachable`, `gallery_failed`, `gallery_invalid`,
+  `gallery_too_large` or `gallery_not_an_image` when the registry cannot be
+  reached, answers an error, answers something unreadable, answers too much, or
+  answers an icon that is not an image.
+
+Every failure is `{ "error": …, "message": … }`. JSON answers carry
+`Cache-Control: no-store`; an icon carries `Cache-Control: private, max-age=3600`.
+
+Verification: `server/tests/gallery-routes.test.mjs` asserts the payloads, the
+facts for a browser entry, a main-only extension, an unsatisfied engine range
+and an unreadable manifest, the icon refusals, and that answering a gallery
+request opens no extension-host connection; `server/tests/gallery-registry.test.mjs`
+covers the client itself, including a followed redirect and the confinement;
+`server/tests/gallery-engine.test.mjs` covers the engine ranges.
+## 14. Extension install and removal routes
+
+Added by change `add-extension-marketplace`. The two mutations run through the
+runtime that is already serving: one management connection, the control
+handshake, and calls on the `extensions` channel. No extension-host session
+starts, the VS Code server is not restarted, and nothing is written to the
+operator's `.vsix` directory.
+
+| Route | Body | Answers |
+|---|---|---|
+| `POST /gallery/install` | `{ "id": "publisher.name", "version"?: "1.2.3" }` | The extension and its uninstalled dependencies, installed |
+| `POST /gallery/uninstall` | `{ "id": "publisher.name" }` | The installed extension, removed |
+
+ttyx proxies them as `POST {base}/api/vscode/extensions/install` and
+`POST {base}/api/vscode/extensions/uninstall`, behind its credential and the
+same-origin check that already covers every non-GET `/api/vscode/` path. Both
+travel the supervisor's request channel, so a mutation cannot race a re-sync or
+a restart; a backend that is not running answers `503` with
+`{ "error": "vscode_operation_failed" }` and asks the runtime nothing.
+
+### What an install does
+
+1. **Plans.** The launcher walks the extension's declared `extensionDependencies`
+   over the same registry manifests the gallery rows read — breadth-first, each
+   identifier once — and orders the result so that every dependency precedes
+   what depends on it. A dependency the runtime already has is neither read nor
+   planned; a cycle drops its back edge instead of looping.
+2. **Downloads.** Each planned archive is streamed into
+   `<user-data-dir>/gallery-cache/`, capped at 256 MiB and at four minutes —
+   an archive is minutes where a manifest is seconds — and checked against the
+   digest in the `.sha256` file the registry names for that version. A version
+   the registry publishes no readable hash for is refused, and so is a
+   location the registry named off its own base — the download then never
+   starts.
+3. **Installs.** Each archive is handed to the runtime's `extensions.install`
+   as `vscode-remote://<authority>/<absolute path>`. The channel's URI
+   transformer rewrites a `file:` URI to `vscode-local:`, which the server
+   cannot read and which never answers, so the remote scheme is the one a
+   caller must use. The runtime replaces an installed version, which is what
+   makes an update the same call as an install.
+4. **Cleans up.** The archive is deleted once the call resolves, successfully or
+   not, so the cache directory holds nothing between requests.
+
+A step that fails stops the install: the remaining steps are not attempted, so
+an extension is never reported installed on top of a dependency that is
+missing.
+
+### Payload
+
+```json
+{
+  "registry": "https://open-vsx.org",
+  "results": [
+    { "id": "redhat.vscode-xml", "version": "0.15.0", "ok": true },
+    { "id": "redhat.java", "version": "1.60.2026121908", "ok": false, "error": "…" }
+  ]
+}
+```
+
+One entry per attempted extension, in install order, each with the version the
+registry resolved — the runtime's own reply does not always carry one. A failed
+entry carries a bounded `error`; nothing else of the runtime's is echoed, and
+no child process output reaches a response.
+
+A removal answers the same envelope with a single entry. The runtime's
+`uninstall` takes the installed extension itself rather than a bare
+identifier — it reads `identifier`, `manifest` and `isApplicationScoped` — so
+the route resolves its target through `getInstalled` first. Stored data is
+kept, so installing the extension again restores its state. A removal another
+installed extension depends on is refused by the runtime, and the refusal is
+that entry's `error` rather than a silent success.
+
+### Refusals
+
+- `405` with `Allow: POST` for any other method.
+- `400` with `gallery_bad_request` for a body that is not a JSON object or
+  names no identifier; `413` with `gallery_body_too_large` for a body over
+  64 KiB; `400` with `gallery_bad_identifier` for an identifier that is not a
+  namespace and a name.
+- `404` with `gallery_not_installed` when a removal names an extension the
+  runtime does not have.
+- `502` with `gallery_runtime_unavailable` when the runtime refuses the
+  management connection.
+- A plan that cannot be built answers the registry's own code — `gallery_not_found`,
+  `gallery_manifest_unavailable`, `gallery_unreachable` — with the extension it
+  failed on named in the message.
+- Every other failure of a single extension — an unreachable archive, a hash
+  mismatch, an oversized archive, a refusal from the runtime — is that
+  extension's entry in `results`, not an error status.
+
+Verification: `server/tests/gallery-install-routes.test.mjs` drives both routes
+against a registry and a runtime fixture — a successful install with its
+dependency in order, a dependency that fails and stops the install, a refused
+removal whose response carries no runtime output, a successful removal, the
+method and body refusals, an extension that is not installed, and a runtime
+that refuses the management connection; `server/tests/gallery-plan.test.mjs`
+covers the walk (chain, diamond, cycle, installed dependency) and
+`server/tests/gallery-download.test.mjs` the cache directory, the hash, the cap
+and the confinement.

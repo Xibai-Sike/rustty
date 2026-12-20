@@ -1,6 +1,7 @@
 use crate::AppState;
 use axum::{
-    extract::{Query, State},
+    body::Bytes,
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -15,6 +16,22 @@ struct LogQuery {
     after: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct IconQuery {
+    /// A path relative to the registry; the launcher refuses anything else.
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct MutationBody {
+    id: String,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// A request body a client sends to a mutation is bounded before it is read.
+const BODY_LIMIT: usize = 64 * 1024;
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/status", get(status))
@@ -22,6 +39,15 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/extensions", get(extensions))
         .route("/extensions/sync", post(sync))
         .route("/scan-extensions", get(scan))
+        .route("/gallery/search", get(gallery_search))
+        .route("/gallery/extensions/:namespace/:name", get(gallery_detail))
+        .route(
+            "/gallery/extensions/:namespace/:name/:version",
+            get(gallery_detail_version),
+        )
+        .route("/gallery/icon", get(gallery_icon))
+        .route("/extensions/install", post(install))
+        .route("/extensions/uninstall", post(uninstall))
         .route("/ext/*path", get(super::resources::extension_resource))
         .route(
             "/ext-host/extensionHostWorkerMain.js",
@@ -74,6 +100,102 @@ async fn scan(State(state): State<AppState>) -> Response {
     match super::scan::scan(&state).await {
         Ok(scan) => ([(header::CACHE_CONTROL, "no-store")], Json(scan)).into_response(),
         Err(message) => error(message),
+    }
+}
+
+/// A gallery refusal in the shape every route answers with, message bounded.
+fn refusal(failure: super::gallery::Failure) -> Response {
+    (
+        failure.status,
+        Json(json!({ "error": failure.code, "message": super::bounded(failure.message) })),
+    )
+        .into_response()
+}
+
+fn json_response(value: serde_json::Value) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+async fn gallery_search(
+    State(state): State<AppState>,
+    Query(query): Query<super::gallery::SearchQuery>,
+) -> Response {
+    match super::gallery::search(&state, &query).await {
+        Ok(value) => json_response(value),
+        Err(failure) => refusal(failure),
+    }
+}
+
+async fn gallery_detail(
+    State(state): State<AppState>,
+    Path((namespace, name)): Path<(String, String)>,
+) -> Response {
+    detail_response(&state, &namespace, &name, None).await
+}
+
+async fn gallery_detail_version(
+    State(state): State<AppState>,
+    Path((namespace, name, version)): Path<(String, String, String)>,
+) -> Response {
+    detail_response(&state, &namespace, &name, Some(&version)).await
+}
+
+async fn detail_response(
+    state: &AppState,
+    namespace: &str,
+    name: &str,
+    version: Option<&str>,
+) -> Response {
+    match super::gallery::detail(state, namespace, name, version).await {
+        Ok(value) => json_response(value),
+        Err(failure) => refusal(failure),
+    }
+}
+
+async fn gallery_icon(State(state): State<AppState>, Query(query): Query<IconQuery>) -> Response {
+    match super::gallery::icon(&state, &query.path).await {
+        Ok(icon) => (
+            [
+                (header::CONTENT_TYPE, icon.content_type),
+                (header::CACHE_CONTROL, icon.cache_control),
+            ],
+            icon.body,
+        )
+            .into_response(),
+        Err(failure) => refusal(failure),
+    }
+}
+
+fn mutation_body(body: &Bytes) -> Result<MutationBody, Response> {
+    if body.len() > BODY_LIMIT {
+        return Err(refusal(super::gallery::Failure::body_too_large()));
+    }
+    serde_json::from_slice(body).map_err(|error| {
+        refusal(super::gallery::Failure::bad_request(format!(
+            "a gallery request body must be a JSON object naming an extension: {error}"
+        )))
+    })
+}
+
+async fn install(State(state): State<AppState>, body: Bytes) -> Response {
+    let parsed = match mutation_body(&body) {
+        Ok(parsed) => parsed,
+        Err(refused) => return refused,
+    };
+    match state.vscode.install(parsed.id, parsed.version).await {
+        Ok(value) => json_response(value),
+        Err(failure) => refusal(failure),
+    }
+}
+
+async fn uninstall(State(state): State<AppState>, body: Bytes) -> Response {
+    let parsed = match mutation_body(&body) {
+        Ok(parsed) => parsed,
+        Err(refused) => return refused,
+    };
+    match state.vscode.uninstall(parsed.id).await {
+        Ok(value) => json_response(value),
+        Err(failure) => refusal(failure),
     }
 }
 

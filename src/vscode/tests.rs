@@ -62,6 +62,8 @@ if '--list-extensions' in args:
     print('log prefix fake.extension@3.0.0')
     sys.exit(0)
 assert '--disable-telemetry' in args and '--disable-update-check' in args
+gallery = arg('--gallery-url')
+assert gallery.startswith('http://') or gallery.startswith('https://')
 host,port = arg('--bind-addr').split(':')
 assert host == '127.0.0.1' and int(port)>0
 relay_host,relay_port = arg('--lsp-bind-addr').split(':')
@@ -79,10 +81,52 @@ if mode == 'exhaust' or (mode == 'crash_once' and count == 1):
     threading.Timer(0.35, lambda: os._exit(9)).start()
 started = time.monotonic()
 class Handler(BaseHTTPRequestHandler):
+    def record(self, method, body=None):
+        with (data/'gallery').open('a') as f:
+            f.write(json.dumps({'method': method, 'path': self.path, 'body': body, 'starts': count})+'\n')
+    def answer(self, code, payload, headers=()):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(body)))
+        for name, value in headers: self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
     def do_GET(self):
         ready = mode != 'never' and (mode != 'delay' or time.monotonic()-started>0.4)
-        self.send_response(204 if ready and self.path=='/healthz' else 503)
-        self.end_headers()
+        path = self.path.split('?')[0]
+        if path == '/healthz':
+            self.send_response(204 if ready else 503)
+            self.end_headers()
+            return
+        if not ready or not path.startswith('/gallery/'):
+            self.send_response(503)
+            self.end_headers()
+            return
+        self.record('GET')
+        if path == '/gallery/search':
+            self.answer(200, {'registry': gallery, 'offset': 0, 'totalSize': 0, 'extensions': []})
+        elif path == '/gallery/icon':
+            self.send_response(200)
+            self.send_header('Content-Type','image/png')
+            self.send_header('Cache-Control','private, max-age=3600')
+            self.send_header('Content-Length','4')
+            self.end_headers()
+            self.wfile.write(b'\x89PNG')
+        elif path.startswith('/gallery/extensions/'):
+            self.answer(200, {'registry': gallery, 'extension': {'id': 'acme.app', 'runnable': True}})
+        else:
+            self.answer(404, {'error': 'gallery_not_found', 'message': 'no gallery route'})
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length).decode() if length else ''
+        self.record('POST', body)
+        if self.path == '/gallery/install':
+            self.answer(200, {'registry': gallery, 'results': [{'id': json.loads(body)['id'], 'version': '1.0.0', 'ok': True}]})
+        elif self.path == '/gallery/uninstall':
+            self.answer(200, {'registry': gallery, 'results': [{'id': json.loads(body)['id'], 'version': '1.0.0', 'ok': False, 'error': "Cannot uninstall 'acme.lib' extension. 'acme.app' extension depends on this."}]})
+        else:
+            self.answer(404, {'error': 'gallery_not_found', 'message': 'no gallery route'})
     def log_message(self,*args): pass
 HTTPServer((host,int(port)), Handler).serve_forever()
 "#;
@@ -131,6 +175,14 @@ impl Fixture {
             .unwrap_or_default()
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
+            .collect()
+    }
+    /// Every gallery request the launcher answered, in order.
+    fn gallery(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.root.join("data/gallery"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
     }
     /// How many `--install-extension` calls targeted a path containing `marker`.
@@ -264,14 +316,19 @@ async fn readiness_exact_arguments_and_stop_reap() {
         .iter()
         .find(|args| args.contains(&"--bind-addr".to_string()))
         .expect("a server launch");
-    assert_eq!(args.len(), 10);
+    assert_eq!(args.len(), 12);
     assert_eq!(args[0], "--bind-addr");
     assert_eq!(args[2], "--user-data-dir");
     assert_eq!(args[4], "--extensions-dir");
-    assert_eq!(args[6], "--lsp-bind-addr");
-    assert_eq!(args[8..], ["--disable-telemetry", "--disable-update-check"]);
+    assert_eq!(args[6], "--gallery-url");
+    assert_eq!(args[7], crate::config::DEFAULT_GALLERY_URL);
+    assert_eq!(args[8], "--lsp-bind-addr");
+    assert_eq!(
+        args[10..],
+        ["--disable-telemetry", "--disable-update-check"]
+    );
     // The reserved relay port is both passed to the launcher and exposed.
-    assert_eq!(status.relay_address.as_deref(), Some(args[7].as_str()));
+    assert_eq!(status.relay_address.as_deref(), Some(args[9].as_str()));
     let pid = status.pid.unwrap();
     manager.stop().await;
     gone(pid).await;
@@ -555,6 +612,17 @@ async fn response(
     auth: Option<&str>,
     origin: Option<&str>,
 ) -> (StatusCode, Value) {
+    respond(app, method, uri, auth, origin, "").await
+}
+
+async fn respond(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    auth: Option<&str>,
+    origin: Option<&str>,
+    body: &str,
+) -> (StatusCode, Value) {
     let mut request = HttpRequest::builder()
         .method(method)
         .uri(uri)
@@ -567,7 +635,7 @@ async fn response(
     }
     let response = app
         .clone()
-        .oneshot(request.body(Body::empty()).unwrap())
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -769,6 +837,227 @@ async fn api_failed_status_is_200_and_diagnostics_never_expose_logs() {
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(value["error"], "vscode_operation_failed");
     manager.stop().await;
+}
+
+#[tokio::test]
+async fn gallery_mutations_are_serialized_with_a_sync_and_refused_while_stopped() {
+    let fixture = Fixture::new("ready").await;
+    let manager = fixture.manager();
+    state(&manager, ServerState::Running).await;
+
+    // The sync stops the server, installs and starts it again; the install
+    // sent beside it waits for the channel and then runs against the new
+    // server, never against one that is down.
+    let (sync, install) = tokio::join!(manager.sync(), manager.install("acme.app".into(), None));
+    sync.unwrap();
+    let installed = install.unwrap();
+    assert_eq!(installed["results"][0]["id"], "acme.app");
+    let requests = fixture.gallery();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "POST");
+    assert_eq!(requests[0]["path"], "/gallery/install");
+    let body: Value = serde_json::from_str(requests[0]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "id": "acme.app", "version": null })
+    );
+    assert_eq!(requests[0]["starts"], 2, "the install ran after the sync");
+
+    // A parked supervisor refuses a mutation without asking the runtime.
+    manager.stop_server().await.unwrap();
+    let asked = fixture.gallery().len();
+    let failure = manager.uninstall("acme.app".into()).await.unwrap_err();
+    assert_eq!(failure.code, "vscode_operation_failed");
+    assert!(
+        failure.message.contains("not running"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(
+        fixture.gallery().len(),
+        asked,
+        "the runtime was never asked"
+    );
+
+    manager.stop().await;
+    descendants_gone(&fixture).await;
+}
+
+#[tokio::test]
+async fn api_gallery_routes_are_authenticated_cross_origin_checked_and_proxied() {
+    let fixture = Fixture::new("ready").await;
+    let manager = Arc::new(fixture.manager());
+    let mut config = fixture.config.clone();
+    config.base_path = "/mounted".into();
+    config.credential = Some("user:pass".into());
+    config.check_origin = true;
+    let token = config.encoded_credential().unwrap();
+    let app = crate::build_app_with_manager(config, manager.clone())
+        .await
+        .unwrap();
+    state(&manager, ServerState::Running).await;
+
+    for (method, path, body) in [
+        ("GET", "gallery/search?query=acme", ""),
+        ("GET", "gallery/extensions/acme/app", ""),
+        (
+            "GET",
+            "gallery/icon?path=/api/acme/app/1.0.0/file/icon.png",
+            "",
+        ),
+        ("POST", "extensions/install", r#"{"id":"acme.app"}"#),
+        ("POST", "extensions/uninstall", r#"{"id":"acme.lib"}"#),
+    ] {
+        let uri = format!("/mounted/api/vscode/{path}");
+        assert_eq!(
+            respond(&app, method, &uri, None, None, body).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        assert_eq!(
+            respond(&app, method, &uri, Some("wrong"), None, body)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        if method == "POST" {
+            assert_eq!(
+                respond(
+                    &app,
+                    method,
+                    &uri,
+                    Some(&token),
+                    Some("https://evil.example"),
+                    body
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+    }
+    assert!(
+        fixture.gallery().is_empty(),
+        "no refusal reached the launcher"
+    );
+
+    let (code, status) = response(
+        &app,
+        "GET",
+        "/mounted/api/vscode/status",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(status["galleryUrl"], crate::config::DEFAULT_GALLERY_URL);
+
+    // An authenticated read answers what the launcher answered.
+    let (code, value) = response(
+        &app,
+        "GET",
+        "/mounted/api/vscode/gallery/search?query=acme",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(value["registry"], crate::config::DEFAULT_GALLERY_URL);
+    assert_eq!(value["totalSize"], 0);
+
+    let (code, value) = response(
+        &app,
+        "GET",
+        "/mounted/api/vscode/gallery/extensions/acme/app",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(value["extension"]["id"], "acme.app");
+
+    let (code, _) = response(
+        &app,
+        "GET",
+        "/mounted/api/vscode/gallery/icon?path=/api/acme/app/1.0.0/file/icon.png",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    // A mutation answers the launcher's own outcome, a refusal included.
+    let (code, value) = respond(
+        &app,
+        "POST",
+        "/mounted/api/vscode/extensions/install",
+        Some(&token),
+        None,
+        r#"{"id":"acme.app"}"#,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(value["results"][0]["id"], "acme.app");
+    assert_eq!(value["results"][0]["ok"], true);
+
+    let (code, value) = respond(
+        &app,
+        "POST",
+        "/mounted/api/vscode/extensions/uninstall",
+        Some(&token),
+        None,
+        r#"{"id":"acme.lib"}"#,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(value["results"][0]["ok"], false);
+    assert!(value["results"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("depends on this"));
+
+    // A body that is not JSON keeps the envelope every route answers with.
+    let (code, value) = respond(
+        &app,
+        "POST",
+        "/mounted/api/vscode/extensions/install",
+        Some(&token),
+        None,
+        "not json",
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(value["error"], "gallery_bad_request");
+
+    // The routes that were already there still answer beside the new ones.
+    let (code, value) = response(
+        &app,
+        "GET",
+        "/mounted/api/vscode/extensions",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(value["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["id"] == "prior.extension"));
+    let (code, _) = response(
+        &app,
+        "POST",
+        "/mounted/api/vscode/extensions/sync",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    manager.stop().await;
+    descendants_gone(&fixture).await;
 }
 
 async fn server_pid(server: &crate::Server) -> u32 {

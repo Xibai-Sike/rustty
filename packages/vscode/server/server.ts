@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -30,8 +30,11 @@ const runtimeEntryUrl = () =>
   );
 const relayEntryUrl = () => entryUrl("./relay.js", "./relay/index.js");
 const pipeEntryUrl = () => entryUrl("./pipe.js", "./pipe/index.js");
+const galleryEntryUrl = () => entryUrl("./gallery.js", "./gallery/index.js");
 /** The route that answers with the runtime's own extension scan. */
 const SCAN_ROUTE = "/scan-extensions";
+/** The prefix the launcher's own gallery routes answer under. */
+const GALLERY_PREFIX = "/gallery/";
 /**
  * The writer that packages the bundled language facade as a `.vsix`. It sits
  * under the package root in the workspace and beside the launcher in the
@@ -64,6 +67,9 @@ Options:
                             loopback listener ttyx bridges one WebSocket to;
                             every connection starts one node extension-host
                             session. No pipe starts without this option.
+  --gallery-url <url>        The extension registry the gallery routes read,
+                            as an http(s) URL. Without it every gallery route
+                            reports that no registry is configured.
   --user-data-dir <dir>      Default: $HOME/.local/share/rustty/data.
                             Created and resolved to a canonical path.
   --extensions-dir <dir>     Default: $HOME/.local/share/rustty/extensions.
@@ -86,12 +92,16 @@ or Hermes services are provided. Workspace trust is not disabled.
 GET /healthz returns 200 only after runtime initialization, otherwise 503.
 GET /scan-extensions returns the runtime's own extension scan as JSON, and
 opens no extension-host connection.
+GET /gallery/search, GET /gallery/extensions/<namespace>/<name>[/<version>] and
+GET /gallery/icon?path=<registry-relative path> read the configured registry
+and open no extension-host connection.
 `;
 
 export interface LauncherOptions {
   "bind-addr"?: string;
   "lsp-bind-addr"?: string;
   "pipe-bind-addr"?: string;
+  "gallery-url"?: string;
   "user-data-dir"?: string;
   "extensions-dir"?: string;
   "install-extension"?: string[];
@@ -180,6 +190,7 @@ export function parseArguments(argv: string[]): LauncherConfig {
     "--bind-addr",
     "--lsp-bind-addr",
     "--pipe-bind-addr",
+    "--gallery-url",
     "--user-data-dir",
     "--extensions-dir",
     "--install-extension",
@@ -230,11 +241,23 @@ export function parseArguments(argv: string[]): LauncherConfig {
     if (argv.length !== 1) throw new Error("--help must be used alone");
     return { mode: "help" };
   }
+  const gallery = options["gallery-url"] as string | undefined;
+  if (gallery !== undefined) {
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(gallery);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:"))
+      throw new Error("--gallery-url must be an http(s) URL");
+  }
   if (options["write-facade"]) {
     for (const flag of [
       "--bind-addr",
       "--lsp-bind-addr",
       "--pipe-bind-addr",
+      "--gallery-url",
       "--install-extension",
       "--list-extensions",
       "--force",
@@ -260,6 +283,8 @@ export function parseArguments(argv: string[]): LauncherConfig {
       throw new Error("--lsp-bind-addr is not valid in extension CLI mode");
     if (options["pipe-bind-addr"])
       throw new Error("--pipe-bind-addr is not valid in extension CLI mode");
+    if (gallery !== undefined)
+      throw new Error("--gallery-url is not valid in extension CLI mode");
     return { mode: "cli", options: options as LauncherOptions };
   }
   if (!options["bind-addr"]) throw new Error("Required argument: --bind-addr");
@@ -463,6 +488,83 @@ export async function launch(
       );
     }
   };
+  /**
+   * The runtime version a gallery row is checked against, read from the
+   * runtime's own `product.json` — the file the runtime itself reads — or from
+   * the copy that sits beside the launcher in the artifact. `null` leaves a
+   * row's compatibility unknown rather than guessing it.
+   */
+  const readRuntimeVersion = async (): Promise<string | null> => {
+    const candidates: URL[] = [];
+    try {
+      candidates.push(new URL("../product.json", runtimeEntryUrl()));
+    } catch {
+      // A launcher without the runtime beside it still has the artifact copy.
+    }
+    candidates.push(new URL("./product.json", import.meta.url));
+    for (const url of candidates) {
+      try {
+        const parsed = JSON.parse(await readFile(fileURLToPath(url), "utf8")) as {
+          version?: unknown;
+        };
+        if (typeof parsed.version === "string") return parsed.version;
+      } catch {
+        // Try the next candidate.
+      }
+    }
+    return null;
+  };
+  let gallery:
+    | {
+        registry: InstanceType<
+          (typeof import("./gallery/index.js"))["Registry"]
+        > | null;
+        version: Promise<string | null>;
+      }
+    | undefined;
+  /**
+   * Answers the gallery routes from the configured registry alone, so a
+   * gallery request opens no extension-host connection.
+   */
+  const answerGalleryRoute = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> => {
+    try {
+      const module = (await import(galleryEntryUrl().href)) as typeof import("./gallery/index.js");
+      gallery ??= {
+        registry: config.options["gallery-url"]
+          ? new module.Registry({ base: config.options["gallery-url"] })
+          : null,
+        version: readRuntimeVersion(),
+      };
+      await module.answerGallery(req, res, {
+        registry: gallery.registry,
+        runtimeVersion: await gallery.version,
+        runtime: {
+          host: config.host,
+          port: (server.address() as { port: number }).port,
+        },
+        cacheDirectory: join(directories["user-data-dir"], "gallery-cache"),
+      });
+    } catch (error) {
+      report(error);
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      const body = JSON.stringify({
+        error: "gallery_failed",
+        message: String((error as Error | null)?.message ?? error).slice(0, 4096),
+      });
+      res.writeHead(500, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Content-Length": Buffer.byteLength(body),
+      });
+      res.end(body);
+    }
+  };
   const server = createServer((req, res) => {
     if (req.url?.split("?")[0] === "/healthz") {
       res.writeHead(state === "ready" ? 200 : 503, {
@@ -479,6 +581,10 @@ export async function launch(
     }
     if (req.url?.split("?")[0] === SCAN_ROUTE) {
       void answerScan(req, res);
+      return;
+    }
+    if (req.url?.split("?")[0].startsWith(GALLERY_PREFIX)) {
+      void answerGalleryRoute(req, res);
       return;
     }
     Promise.resolve()

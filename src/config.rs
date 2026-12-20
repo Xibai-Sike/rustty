@@ -227,6 +227,10 @@ pub struct Config {
     #[arg(long)]
     pub browser_extension_host: bool,
 
+    /// Extension registry the gallery reads (default: Open VSX).
+    #[arg(long, default_value = DEFAULT_GALLERY_URL, value_parser = gallery_url)]
+    pub vscode_gallery_url: String,
+
     /// Command and arguments to run
     #[arg(last = true, required = false)]
     pub command: Vec<String>,
@@ -952,6 +956,23 @@ fn default_vscode_dir(leaf: &str) -> PathBuf {
     default_vscode_base_from(std::env::var("HOME").ok().as_deref()).join(leaf)
 }
 
+/// The extension registry the gallery reads when none is configured.
+pub(crate) const DEFAULT_GALLERY_URL: &str = "https://open-vsx.org";
+
+/// A registry base: an http(s) URL with nothing that could break a request.
+fn gallery_url(value: &str) -> Result<String, String> {
+    let trimmed = value.trim_end_matches('/');
+    let http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    if http
+        && trimmed.len() > "https://".len()
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        Ok(trimmed.to_string())
+    } else {
+        Err("the gallery URL must be an http(s) URL".into())
+    }
+}
+
 fn default_data_dir_from(xdg_data_home: Option<&str>, home: Option<&str>, leaf: &str) -> PathBuf {
     if let Some(xdg) = xdg_data_home.filter(|path| !path.is_empty()) {
         return PathBuf::from(xdg).join("rustty").join(leaf);
@@ -1019,6 +1040,7 @@ impl Config {
             vscode_server_port: 0,
             vscode_lsp_port: 0,
             browser_extension_host: false,
+            vscode_gallery_url: DEFAULT_GALLERY_URL.to_string(),
             command: vec![],
         }
     }
@@ -1089,6 +1111,7 @@ mod tests {
         assert_eq!(config.vscode_node(), PathBuf::from("node"));
         assert_eq!(config.vscode_server_port, 0);
         assert_eq!(config.vscode_lsp_port, 0);
+        assert_eq!(config.vscode_gallery_url, DEFAULT_GALLERY_URL);
         assert_eq!(
             config.vscode_extensions_dir(),
             default_vscode_dir("extensions")
@@ -1119,6 +1142,8 @@ mod tests {
             "9876",
             "--vscode-lsp-port",
             "9877",
+            "--vscode-gallery-url",
+            "https://registry.example/openvsx/",
         ])
         .unwrap();
         assert_eq!(config.vscode_server, Some(PathBuf::from("/srv/vscode")));
@@ -1128,6 +1153,16 @@ mod tests {
         assert_eq!(config.vscode_vsix_dir(), PathBuf::from("/vsix"));
         assert_eq!(config.vscode_server_port, 9876);
         assert_eq!(config.vscode_lsp_port, 9877);
+        assert_eq!(
+            config.vscode_gallery_url,
+            "https://registry.example/openvsx"
+        );
+        for url in ["ftp://registry.example", "not a url", "https://"] {
+            assert!(
+                Config::try_parse_from(["rustty", "--vscode-gallery-url", url]).is_err(),
+                "{url}"
+            );
+        }
         let help = Config::try_parse_from(["rustty", "--help"])
             .unwrap_err()
             .to_string();
@@ -1139,6 +1174,7 @@ mod tests {
             "--vscode-vsix-dir",
             "--vscode-server-port",
             "--vscode-lsp-port",
+            "--vscode-gallery-url",
         ] {
             assert!(help.contains(flag));
         }

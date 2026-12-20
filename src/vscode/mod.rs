@@ -1,4 +1,6 @@
+mod gallery;
 mod logs;
+mod loopback;
 pub(crate) mod pipe;
 mod process;
 pub(crate) mod resources;
@@ -11,6 +13,7 @@ use crate::Config;
 use logs::{LogLine, Logs};
 use process::{Groups, Process};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -59,6 +62,8 @@ pub(crate) struct Status {
     pub install_results: Vec<InstallResult>,
     /// The opt-in for ttyx's own browser extension host, as configured.
     pub browser_extension_host: bool,
+    /// The extension registry the launcher's gallery routes read.
+    pub gallery_url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +150,15 @@ enum Request {
     Inventory(oneshot::Sender<Result<Vec<Extension>, String>>),
     Start(oneshot::Sender<Result<Status, String>>),
     Stop(oneshot::Sender<Result<Status, String>>),
+    Install {
+        id: String,
+        version: Option<String>,
+        reply: oneshot::Sender<Result<Value, gallery::Failure>>,
+    },
+    Uninstall {
+        id: String,
+        reply: oneshot::Sender<Result<Value, gallery::Failure>>,
+    },
 }
 
 pub(crate) struct Manager {
@@ -181,6 +195,7 @@ impl Manager {
             vsix_dir: Some(absolute(config.vscode_vsix_dir())),
             install_results: Vec::new(),
             browser_extension_host: config.browser_extension_host,
+            gallery_url: config.vscode_gallery_url.clone(),
         });
         let (shutdown, mut shutdown_rx) = watch::channel(false);
         let (done_tx, done) = watch::channel(!configured);
@@ -303,6 +318,37 @@ impl Manager {
     /// start or restart request arrives.
     pub async fn stop_server(&self) -> Result<Status, String> {
         self.request(Request::Stop).await
+    }
+    /// Install an extension, and the dependencies it declares, by identifier.
+    pub async fn install(
+        &self,
+        id: String,
+        version: Option<String>,
+    ) -> Result<Value, gallery::Failure> {
+        self.gallery_request(|reply| Request::Install { id, version, reply })
+            .await
+    }
+    /// Remove an installed extension by identifier, keeping its stored data.
+    pub async fn uninstall(&self, id: String) -> Result<Value, gallery::Failure> {
+        self.gallery_request(|reply| Request::Uninstall { id, reply })
+            .await
+    }
+    /// A mutation travels the supervisor's channel, so it cannot race a
+    /// re-sync or a restart, and its refusal keeps the launcher's own shape.
+    async fn gallery_request<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, gallery::Failure>>) -> Request,
+    ) -> Result<T, gallery::Failure> {
+        let tx = self
+            .requests
+            .as_ref()
+            .ok_or_else(gallery::Failure::not_configured)?;
+        let (reply, rx) = oneshot::channel();
+        tx.send(make(reply))
+            .await
+            .map_err(|_| gallery::Failure::operation("VS Code supervisor stopped"))?;
+        rx.await
+            .map_err(|_| gallery::Failure::operation("VS Code supervisor stopped"))?
     }
     /// Retained output and lifecycle lines newer than `after`.
     pub fn logs(&self, after: u64) -> Vec<LogLine> {
@@ -473,6 +519,10 @@ impl Supervisor {
             format!("127.0.0.1:{}", self.port).into(),
         ];
         args.extend(self.directory_args());
+        args.extend([
+            "--gallery-url".into(),
+            self.config.vscode_gallery_url.clone().into(),
+        ]);
         args.extend([
             "--lsp-bind-addr".into(),
             format!("127.0.0.1:{}", self.relay_port).into(),
@@ -841,6 +891,33 @@ impl Supervisor {
                             .map(|_| self.status.borrow().clone())
                             .map_err(bounded),
                     );
+                }
+                Request::Install { id, version, reply } => {
+                    tracing::info!(extension = %id, "vscode extension install requested");
+                    self.log(format!("extension install requested: {id}"));
+                    // The borrow ends with this statement, before the await.
+                    let base_url = gallery::running_base_url(&self.status.borrow());
+                    let result = match base_url {
+                        Ok(base_url) => gallery::install(&base_url, &id, version.as_deref()).await,
+                        Err(failure) => Err(failure),
+                    };
+                    if let Err(failure) = &result {
+                        self.log(format!("extension install failed: {}", failure.message));
+                    }
+                    let _ = reply.send(result);
+                }
+                Request::Uninstall { id, reply } => {
+                    tracing::info!(extension = %id, "vscode extension uninstall requested");
+                    self.log(format!("extension uninstall requested: {id}"));
+                    let base_url = gallery::running_base_url(&self.status.borrow());
+                    let result = match base_url {
+                        Ok(base_url) => gallery::uninstall(&base_url, &id).await,
+                        Err(failure) => Err(failure),
+                    };
+                    if let Err(failure) = &result {
+                        self.log(format!("extension uninstall failed: {}", failure.message));
+                    }
+                    let _ = reply.send(result);
                 }
                 Request::Stop(reply) => {
                     tracing::info!("vscode stop requested");
