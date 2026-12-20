@@ -14,7 +14,7 @@ Two facts follow, and they shape every decision below.
 
 **The extension host is per browser client.** `createExtensionHostWorker` builds a `new Worker(...)` in the page (`packages/extension-host/src/session/worker-bootstrap.ts:68`), and the bootstrap, the folder authoring and the host's sessions all live there. The server-side VS Code runtime is shared; the workspace folder is not.
 
-The far-left column is the shell's session sidebar, and it already models hosting more than one panel. `SidebarRegistry` carries `position: "left"` and `getLeftRailPanels()` (`packages/app/src/dock/surface/SidebarRegistry.ts:31`), and the `sidebar-placement` capability states that the sessions bar "SHALL show at most one panel's content at a time", that the shell "SHALL persist the left rail's active panel state", that a stale id "falls back to its first registered panel", and that toggling a rail "SHALL restore that side's most recently active panel (left)". What is missing is the shell half: `ShellLayoutController` reads `leftPanels[0]` positionally (`packages/app/src/dock/controller/ShellLayoutController.ts:391`), and the persistence's old active-panel `left` field is read-only and never written (`packages/app/src/dock/sidebarPersistence.ts:57`).
+The far-left column hosts two registered panels today — `sessions` and `projects` — switched by a tab strip in the sidebar's header row (`packages/app/src/dock/components/shell/LeftRailSwitcher.tsx`), with the hosted id persisted as `leftPanel` and resolved through `resolveLeftPanel` (`packages/app/src/dock/sidebarPersistence.ts`). The two panels describe one thing from two sides: which sessions work in which project. The session list carries no project at all — `GET /api/sessions` returns name, state, connections and creation time — while the projects panel lists aliases and paths on its own, so nothing in the shell connects a session to the project it works in.
 
 ## Goals / Non-Goals
 
@@ -22,6 +22,7 @@ The far-left column is the shell's session sidebar, and it already models hostin
 
 - Several named projects coexist, each with one path that is its own file root.
 - The user can add, rename, remove and choose a project from the shell.
+- The shell shows which sessions work in which project, in one panel.
 - The active project decides which root every workspace operation resolves against.
 - The active project's path is the VS Code runtime's single workspace folder.
 - The administrator keeps the authority over where projects may live.
@@ -31,8 +32,8 @@ The far-left column is the shell's session sidebar, and it already models hostin
 - Multi-root VS Code workspaces. A project has exactly one folder. `authorFolders` still takes a list, but nothing adds a second entry.
 - Changing the server-side VS Code runtime's shared lifetime, extensions directory or port.
 - Nesting a project inside another project's root. Projects are peers.
-- Moving an existing terminal session between projects. A session keeps its working directory for life.
-- Per-session projects. One client holds one active project.
+- Moving an existing terminal session between projects. A session keeps its working directory for life; the panel never re-homes one, and a session's group only follows the working directory it already has.
+- A per-session active project. One client holds one active project; the project a session owns decides which group lists it and nothing else.
 
 ## Decisions
 
@@ -88,19 +89,47 @@ Rationale: the user chose that the explorer always shows the active project. The
 
 Alternative rejected: *the explorer follows the session's project*. It would move the explorer's content without the active project changing, and the tree's paths would silently re-point at another root.
 
-### 7. The projects panel lives in the far-left session sidebar
+### 7. Projects and sessions share one left-rail panel
 
-The projects panel registers as a left-rail panel — `registerSidebarPanel({ id: "projects", position: "left" })` — so it is hosted in the shell's far-left column beside the sessions panel, not in a surface zone.
+The far-left sidebar registers a single panel — `registerSidebarPanel({ id: "workspace", position: "left" })` — that lists projects as group headers and the sessions each project owns beneath them. Projects do not register a panel of their own, so the rail's registered set is that one panel; panels parked on the rail from a zone keep joining the switcher.
 
-The left rail already models exactly this. `sidebar-placement` states that the sessions bar "SHALL show at most one panel's content at a time", that the shell "SHALL persist the left rail's active panel state", that a stale id "falls back to its first registered panel", and that toggling a rail "SHALL restore that side's most recently active panel (left)". The registry already carries `position: "left"` and `getLeftRailPanels()` (`packages/app/src/dock/surface/SidebarRegistry.ts:31`). What is missing is the shell half: `ShellLayoutController` reads `leftPanels[0]` positionally (`packages/app/src/dock/controller/ShellLayoutController.ts:391`), and the persistence's `left` field — the old active-panel id — is read-only and never written (`packages/app/src/dock/sidebarPersistence.ts:57`). This change therefore implements the capability's existing promise: an active left panel, a persisted id, and a switcher.
+Rationale: a project and the sessions working inside it are one thing to the user. Two panels behind a switcher hide which sessions belong to which project, and make the rail grow a switcher for content that always belongs together; one panel also closes the narrow-viewport gap, where the overlay renders panel content without the switcher.
 
-The switcher is a tab strip in the sidebar's existing header row; `SessionListPanel` already renders an `h-9` header there.
+Alternative rejected: *a second left-rail panel with a switcher* — this change's earlier decision. It keeps each list simple, but the user switches panels to see the relationship the merge exists to show, and every profile that persisted `leftPanel: "projects"` needs a fallback.
 
-Rationale: the user asked for the panel in the far-left session sidebar, and `sidebar-placement` already describes a left rail that hosts several panels one at a time with a persisted active id. Two requirements of that capability change: "Panel side registration" must admit a second left-rail panel, and "Default panel placement" must list the projects panel.
+Alternative rejected: *a project dropdown in the panel header*. It hides the other projects' sessions entirely — the same information loss the switcher caused.
 
-Alternative rejected: *a vertical activity bar on the far left*. It would mirror the right side's `ContextPanelRail` and make `context-panel-rail`'s "the left rail SHALL keep its activity-bar style" literally true — but it restructures the shell's column layout and the sidebar chrome, which is more than placing a panel.
+Alternative rejected: *two stacked sections in one panel*. Two independent lists in one container still do not express ownership.
 
-Alternative rejected: *the left zone*. It is a first-class surface slot needing no chrome, but it is a zone in the surface layout rather than the far-left session sidebar the user named, and it would leave the left rail hosting a single panel.
+The panel's shape follows from the grouping: a project row is the group header — alias, path, a marker for the active project, and the group's own actions — and the session rows beneath it keep the row the sessions list renders today. Group headers are collapsible, and the collapsed set persists per device beside the project list. The panel header carries the title only; creation happens in a group.
+
+### 7a. The server resolves which project owns a session
+
+`GET /api/sessions` reports a `project` identifier per session: the project whose root contains the session's current working directory (`ProjectRegistry::project_for_path`, longest root wins), the project the session was created in when it has reported no working directory, and none when neither applies. The panel groups by that identifier and lists a session that owns none in a trailing group.
+
+Rationale: the session list carries no working directory and no project today, and the ownership rule already exists server-side — the Git enricher resolves a session's repository through the same `project_for_path`. Resolving it once on the server keeps the rule in one place and keeps every session's host path out of the list payload.
+
+Alternative rejected: *return each session's working directory and group in the browser*. `projectOwningPath` exists client-side, but it would put every session's absolute path into the list response and duplicate the rule the server already applies to Git.
+
+Alternative rejected: *group by the project recorded at creation*. The client's session creation names no project today, so most sessions would land in the trailing group, and a session that `cd`s into another project would stay grouped with the wrong one — disagreeing with the Git panel.
+
+### 7b. A project group starts a session in that project
+
+Each project group starts a session through `POST /api/sessions { name, project, cwd }`, so the server validates the working directory against that project and records it. The trailing group lists sessions that own no project and starts none; the panel header keeps no global create.
+
+Rationale: the group is where the user is; creating there needs no separate target choice, and the server already validates a project-scoped working directory. A global create would keep producing sessions that own no project and land in the trailing group.
+
+Alternative rejected: *keep the header's name input and a global "New"*. It is the fastest path to a session that belongs nowhere, and the welcome overlay — the other place a session is born — is made project-aware in the same change.
+
+### 7c. The welcome overlay starts sessions in a project and loses its cover art
+
+The center's welcome overlay creates its session through the same project-scoped path as a panel group: it names the active project by default, lets the user choose another registered project, and creates the session with its working directory at that project's root. Choosing a project there scopes the new session only; it does not change the active project. The overlay's decorative terminal illustration and aura go; what remains is the title, the project choice, the optional session name and the one action.
+
+Rationale: the overlay is the first screen a fresh profile sees and the other place a session is born — a session created there without a project would land in the panel's trailing group and disagree with the panel the user is about to use. The illustration carried nothing the form did not already carry.
+
+Alternative rejected: *leave the overlay alone*. Its global create would keep producing sessions that own no project, so the merged panel's grouping would be wrong for the very first session a user makes.
+
+Alternative rejected: *the overlay opens the sidebar panel instead*. The center is empty by definition; sending the user to the sidebar leaves the center empty.
 
 ### 8. `--file-root` keeps its meaning; `--projects-parent` is new
 
@@ -119,11 +148,13 @@ Alternative rejected: *repurpose `--file-root` as the permitted parent*. It woul
 - **[Switching projects ends the extension host's sessions]** → An extension that was mid-work loses its state. This is the existing `rebootstrap()` semantics; keeping a stale folder would violate the folder/root binding, so ending the sessions is the correct trade.
 - **[The permitted parent defaults to `/`, so the file API's reach is not bounded by `--file-root` alone]** → Any authenticated client may register a directory anywhere on the host, and the workspace file API will then serve it. This is the requested default. Mitigation: the administrator narrows `--projects-parent` to a subtree, the flag is documented as the boundary, and a deployment that registers no second project is unaffected.
 - **[Each registered project holds a `FileService` and a `GitService`]** → Memory grows with the project count. Registration is an explicit user action and the count is small; the watch registry already keys by canonical root, so each project gets its own native watcher without further work.
-- **[The far-left column gains a switcher and a persisted active panel]** → Every user sees the session sidebar change shape, and the sessions panel is no longer the only thing in it. The behavior is not invented here: `sidebar-placement` already requires the left rail to hold one panel at a time, to persist its active panel, and to fall back to the first registered panel. Mitigation: that fallback keeps a profile without an id landing on the sessions panel exactly as today.
+- **[The left panel's shape changes for every user]** → Sessions are no longer one flat list: they are grouped under projects, and the two panels a profile knew are one. Mitigation: a profile that persisted `leftPanel: "sessions"` or `"projects"` resolves to the workspace panel through the existing stale-id fallback, so nothing migrates; project order and the session order inside a group follow the lists that already exist.
+- **[A session's group can change while it runs]** → Grouping follows the session's current working directory, so a session that `cd`s into another project moves groups. Mitigation: this matches the Git panel, which already resolves a session's repository through the same rule; a session that has reported no working directory stays in the project it was created in.
+- **[Session row actions are suppressed in the kit today]** → `HoverActionRow` renders no actions (`packages/ui-kit/src/surfaces/hover-action-row.tsx`), so a session's delete action is unreachable. Mitigation: the merged panel's rows render their actions through a row that shows them, and the panel's tests assert the action is reachable.
 
 ## Migration Plan
 
 - No data migration. A deployment with `--file-root` behaves exactly as before: the file root is the default project and the only project, and no path outside it is served until the user registers one.
-- The browser's stored project list is empty on first run; the client seeds it from the default project the server reports.
-- The left rail's persisted state gains an active-panel id. A profile saved before this change has none, so the left rail falls back to its first registered panel — the sessions panel — exactly as today.
+- The browser's stored project list is empty on first run; the client seeds it from the default project the server reports. The collapsed-group set is absent on such a profile, so every group starts expanded.
+- The left rail's persisted active-panel id keeps its meaning. A profile that persisted `leftPanel: "sessions"` or `"projects"` finds neither panel registered and falls back to the first registered left-rail panel — the workspace panel — through the rule `sidebar-placement` already states; a profile with no id lands on the same panel.
 - Rollback: the server resolves an unnamed request against the default project, so an older client against a newer server keeps working unchanged. A newer client against an older server finds the project endpoints absent, reports that projects are unavailable, and falls back to the default project.

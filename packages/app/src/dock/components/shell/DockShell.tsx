@@ -84,10 +84,8 @@ export function DockShell(_props: Props) {
       centerHeader={<HostTabsRow host="center" />}
       centerHostRef={shell.registerCenterHost}
       centerWelcome={shell.centerHasTab ? null : <WelcomePage />}
-      leftZone={<ContextPanel zone="left" />}
       bottomZone={<ContextPanel zone="bottom" />}
       bottomPeek={<RailPeekPanel zone="bottom" peek={shell.railPeek} />}
-      leftPeek={<RailPeekPanel zone="left" peek={shell.railPeek} />}
       // The hover-preview cards float over the work area from inside the row
       // (side zones) and the dock column (the band), the same two positioning
       // contexts an expanded zone overlays — but outside the zone frames, so

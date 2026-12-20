@@ -7,30 +7,17 @@ import {
   resetSidebarRegistry,
 } from "../surface/SidebarRegistry";
 
-/** Minimal stand-in for the app config; registration only stores the panels'
- * content closures, which these tests never mount. */
-const config = {
-  wsBase: "ws://test/ws",
-  tokenUrl: "/token",
-  clientOptions: {},
-  termOptions: {},
-  flowControl: {},
-} as never;
-
 describe("default panel registrations (sidebar-placement delta)", () => {
   beforeEach(() => {
     resetSidebarRegistry();
-    registerDefaultSidebarPanels(config);
+    registerDefaultSidebarPanels();
   });
 
-  test("the sessions and projects panels register on the left rail", () => {
-    expect(getLeftRailPanels().map((p) => p.id)).toEqual([
-      "sessions",
-      "projects",
-    ]);
-    const projects = getLeftRailPanels()[1];
-    expect(projects.label).toBe("Projects");
-    expect(projects.icon).toBeTruthy();
+  test("the workspace panel registers on the left rail", () => {
+    expect(getLeftRailPanels().map((p) => p.id)).toEqual(["workspace"]);
+    const workspace = getLeftRailPanels()[0];
+    expect(workspace.label).toBe("Workspace");
+    expect(workspace.icon).toBeTruthy();
   });
 
   test("info, files, search and git register as right-zone surfaces", () => {

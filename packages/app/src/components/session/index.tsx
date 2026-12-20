@@ -5,6 +5,8 @@ import { installActiveSessionSync } from "../../dock/activeSessionSync";
 import { setAppConfig } from "../../dock/appConfig";
 import { DockShell } from "../../dock/components/shell/DockShell";
 import { registerPaneContentFactories } from "../../dock/components/surface/paneContent";
+import { loadActivePanels } from "../../dock/sidebarPersistence";
+import { hydrateLeftRailMembers } from "../../dock/surface/leftRailMembership";
 import { registerSidebarPanel } from "../../dock/surface/SidebarRegistry";
 import {
   DIFF_SURFACE_ID,
@@ -24,20 +26,17 @@ import { registerGitPanel } from "../git/registerGitPanel";
 import {
   DiffSurfaceIcon,
   EditorSurfaceIcon,
-  FileExplorerIcon,
   FileSearchIcon,
   NotebookSurfaceIcon,
   ProjectsIcon,
-  SessionsIcon,
   TerminalSurfaceIcon,
 } from "../icons";
 import { registerInfoPanel } from "../info/registerInfoPanel";
 import { registerProcessPortSections } from "../info/registerProcessPortSections";
 import { registerSnapshotsSection } from "../info/registerSnapshotsSection";
-import { ProjectsPanel } from "../projects/ProjectsPanel";
 import type { ClientOptions, FlowControl } from "../terminal/xterm";
 import { registerExtPanels } from "../vscode/registerExtPanels";
-import { SessionListPanel } from "./SessionListPanel";
+import { WorkspacePanel } from "../workspace/WorkspacePanel";
 
 interface Props {
   wsBase: string;
@@ -47,30 +46,17 @@ interface Props {
   flowControl: FlowControl;
 }
 
-/** Register the shell's default panels with their placement: navigation
- * (`sessions`) in the session sidebar, inspection surfaces (`info`, `files`,
- * `search`, `git`) defaulting to the right zone — info first, so it is the
- * right zone's default surface. Safe to call again — the registry's
- * duplicate-id guard ignores repeats. */
-export function registerDefaultSidebarPanels(config: {
-  wsBase: string;
-  tokenUrl: string;
-  clientOptions: ClientOptions;
-  termOptions: ITerminalOptions;
-  flowControl: FlowControl;
-}): void {
+/** Register the shell's default panels with their placement: the workspace
+ * panel (projects and the sessions they own) in the session sidebar,
+ * inspection surfaces (`info`, `files`, `search`, `git`) defaulting to the
+ * right zone — info first, so it is the right zone's default surface. Safe
+ * to call again — the registry's duplicate-id guard ignores repeats. */
+export function registerDefaultSidebarPanels(): void {
   registerSidebarPanel({
-    id: "sessions",
-    icon: <SessionsIcon />,
-    label: "Sessions",
-    content: () => <SessionListPanel config={config} />,
-    position: "left",
-  });
-  registerSidebarPanel({
-    id: "projects",
+    id: "workspace",
     icon: <ProjectsIcon />,
-    label: "Projects",
-    content: () => <ProjectsPanel />,
+    label: "Workspace",
+    content: () => <WorkspacePanel />,
     position: "left",
   });
 
@@ -144,7 +130,10 @@ export function SessionLayout({
     bootstrapped.current = true;
     setAppConfig(config);
     registerPaneContentFactories(config);
-    registerDefaultSidebarPanels(config);
+    registerDefaultSidebarPanels();
+    // The panels the user parked on the left rail, resolved against the
+    // registrations above — a stale id drops here, once per boot.
+    hydrateLeftRailMembers(loadActivePanels().leftMembers ?? []);
     // The active session follows the terminal tab the user activates, from
     // whatever control activated it (a center tab, a zone tab, the rail, a
     // restore) — the rail panels read the same identity.

@@ -605,6 +605,8 @@ pub struct SessionManager {
     spawn_cwd: Option<String>,
     // Resolves session Git context asynchronously for every session.
     enricher: Arc<SessionMetadataEnricher>,
+    // The registered projects; resolves which project owns a session.
+    projects: Option<Arc<ProjectRegistry>>,
 }
 
 impl SessionManager {
@@ -613,12 +615,13 @@ impl SessionManager {
         spawn_cwd: Option<String>,
         projects: Option<Arc<ProjectRegistry>>,
     ) -> Arc<Self> {
-        let enricher = Arc::new(SessionMetadataEnricher::new(projects));
+        let enricher = Arc::new(SessionMetadataEnricher::new(projects.clone()));
         let manager = Arc::new(Self {
             sessions: Mutex::new(HashMap::new()),
             scrollback_lines,
             spawn_cwd,
             enricher: enricher.clone(),
+            projects,
         });
         enricher.attach(&manager);
         spawn_flush_loop(&manager);
@@ -698,16 +701,58 @@ impl SessionManager {
         self.sessions.lock().unwrap().remove(name);
     }
 
-    pub fn list_info(&self) -> Vec<SessionInfo> {
-        let map = self.sessions.lock().unwrap();
-        map.values()
-            .map(|s| SessionInfo {
-                name: s.name.clone(),
-                state: s.state,
-                connections: s.connections.len(),
-                created_at: s.created_at,
-            })
-            .collect()
+    /// How many sessions exist. The websocket's default session name only
+    /// needs the count, never the list.
+    pub fn session_count(&self) -> usize {
+        self.sessions.lock().unwrap().len()
+    }
+
+    /// Every session, each carrying the project that owns it: the project
+    /// whose root contains the session's current working directory — the
+    /// deepest root when several contain it — the project it was created in
+    /// when it has reported no working directory, and none when neither
+    /// applies. The rows are collected under the map lock; the ownership
+    /// lookup canonicalizes paths on the filesystem and runs outside it.
+    pub async fn list_info_with_projects(&self) -> Vec<SessionInfo> {
+        let rows: Vec<(SessionInfo, Option<String>, Option<String>)> = {
+            let map = self.sessions.lock().unwrap();
+            map.values()
+                .map(|s| {
+                    (
+                        SessionInfo {
+                            name: s.name.clone(),
+                            state: s.state,
+                            connections: s.connections.len(),
+                            created_at: s.created_at,
+                            project: None,
+                        },
+                        s.session_metadata.cwd.clone(),
+                        s.project_id.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut sessions = Vec::with_capacity(rows.len());
+        for (mut info, cwd, created_in) in rows {
+            info.project = match cwd {
+                Some(cwd) => match &self.projects {
+                    Some(projects) => projects
+                        .project_for_path(Path::new(&cwd))
+                        .await
+                        .map(|project| project.id.clone()),
+                    None => None,
+                },
+                // A session that never reported a working directory falls
+                // back to the project it was created in, when that project
+                // is still registered.
+                None => created_in.filter(|id| match &self.projects {
+                    Some(projects) => projects.get(Some(id)).is_ok(),
+                    None => false,
+                }),
+            };
+            sessions.push(info);
+        }
+        sessions
     }
 
     /// The project a session was created in, when it was created through
@@ -774,6 +819,9 @@ pub struct SessionInfo {
     pub state: SessionState,
     pub connections: usize,
     pub created_at: u64,
+    /// The identifier of the project that owns the session, or `null`
+    /// when no registered project does.
+    pub project: Option<String>,
 }
 
 fn serialize_state<S>(state: &SessionState, s: S) -> Result<S::Ok, S::Error>

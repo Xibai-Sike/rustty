@@ -9,7 +9,7 @@ The frontend SHALL register a file explorer as a sidebar panel in the activity-b
 #### Scenario: Panel is registered
 
 - **WHEN** the application shell initializes its sidebar panels
-- **THEN** a file explorer panel with a distinct icon and label is available alongside the sessions panel
+- **THEN** a file explorer panel with a distinct icon and label is available alongside the workspace panel
 
 #### Scenario: Panel follows an in-project active cwd
 

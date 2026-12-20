@@ -105,7 +105,8 @@ Common server flags (see `rustty --help` for the full list):
 | `-S`, `-C`, `-K` | Enable TLS and set the certificate/key files. |
 | `-D, --static-dir <DIR>` | Serve a static frontend build from `DIR`. |
 | `-I, --index <FILE>` | Custom `index.html` for the app shell. |
-| `--file-root <DIR>` | Enable the workspace file API rooted at `DIR`. |
+| `--file-root <DIR>` | Enable the workspace file API rooted at `DIR`. It is also the default project: the workspace a client works in when it names no project of its own. |
+| `--projects-parent <DIR>` | Directory under which client-registered project roots may live (default: `/`). Narrow it to confine the projects a client can add. |
 | `--snapshot-dir <DIR>` | Where session HTML snapshots are stored. |
 | `--engines-config <FILE>` | JSON document providing the agent-run engine registry. |
 | `--lsp-config <FILE>` | JSON document providing the language-server preset registry. |

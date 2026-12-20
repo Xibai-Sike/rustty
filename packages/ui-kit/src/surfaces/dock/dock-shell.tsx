@@ -61,12 +61,8 @@ export type DockShellProps = Partial<DockContextRailProps> & {
   centerHostRef?: Ref<HTMLDivElement>;
   /** Overlay over the empty center host (welcome). `null` hides it. */
   centerWelcome?: ReactNode;
-  /** Left zone element, rendered as the row's first child. */
-  leftZone?: ReactNode;
   /** Bottom zone element, rendered inside the workspace column. */
   bottomZone?: ReactNode;
-  /** Left zone's floating hover-preview card (row-level sibling). */
-  leftPeek?: ReactNode;
   /** Bottom zone's floating hover-preview card (inside the workspace column). */
   bottomPeek?: ReactNode;
   /** The right column, used verbatim when the caller composes it itself.
@@ -113,8 +109,8 @@ export type DockShellProps = Partial<DockContextRailProps> & {
 };
 
 /**
- * The dock shell: session sidebar, left zone, workspace column with the center
- * and the bottom zone — and the right column, where the context rail lives by
+ * The dock shell: session sidebar, workspace column with the center and the
+ * bottom zone — and the right column, where the context rail lives by
  * default: the shell composes `DockContextRail` from the pass-through rail
  * props and docks its children (the right zone and its peek card) beside the
  * strip as one fused surface. A caller-built `rightColumn` overrides the
@@ -136,9 +132,7 @@ export function DockShell({
   centerHeader,
   centerHostRef,
   centerWelcome,
-  leftZone,
   bottomZone,
-  leftPeek,
   bottomPeek,
   rightColumn,
   // DockContextRail pass-through: the default right column's data and intents.
@@ -150,6 +144,7 @@ export function DockShell({
   onZoneDragEnd,
   onZoneDragCancel,
   onMoveToZone,
+  onMoveToLeftRail,
   footer,
   showOrderNumbers = false,
   onHoverItem,
@@ -204,6 +199,7 @@ export function DockShell({
       onZoneDragEnd={onZoneDragEnd}
       onZoneDragCancel={onZoneDragCancel}
       onMoveToZone={onMoveToZone}
+      onMoveToLeftRail={onMoveToLeftRail}
       footer={footer}
       showOrderNumbers={showOrderNumbers}
       onHoverItem={onHoverItem}
@@ -273,10 +269,10 @@ export function DockShell({
     );
   }
 
-  // --- Wide layout: sidebar, left zone, workspace column (center + bottom),
-  // right column — the default context rail unless the caller overrides it.
-  // The row band shares one flex line; the status strip is the shell's floor
-  // beneath it, outside the zone system. ---
+  // --- Wide layout: sidebar, workspace column (center + bottom), right column
+  // — the default context rail unless the caller overrides it. The row band
+  // shares one flex line; the status strip is the shell's floor beneath it,
+  // outside the zone system. ---
   return (
     <div
       className={cn("ttyd-shell", className)}
@@ -286,13 +282,11 @@ export function DockShell({
         {sidebar}
         {clusterChrome}
         <div className="ttyd-workspace-row" data-workspace-row>
-          {leftZone}
           <div className="ttyd-workspace-column" data-workspace-dock>
             {center}
             {bottomZone}
             {bottomPeek}
           </div>
-          {leftPeek}
           {rightColumn ?? defaultRightColumn}
         </div>
         {rowSiblings}

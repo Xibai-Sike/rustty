@@ -83,6 +83,18 @@ describe("DockShell floating layer", () => {
 describe("DockShell status bar slot", () => {
   const bar = <div data-status-bar-stub="">status</div>;
 
+  it("opens the wide row with the workspace column: no left zone beside it", () => {
+    const { container } = render(
+      <DockShell
+        items={items}
+        onToggle={() => {}}
+        sidebar={<div data-sidebar-stub="">sidebar</div>}
+      />,
+    );
+    const row = container.querySelector("[data-workspace-row]") as HTMLElement;
+    expect(row.firstElementChild).toHaveAttribute("data-workspace-dock");
+  });
+
   it("composes the bar beneath the workspace row, keeping the row's anchors", () => {
     const { container } = render(
       <DockShell items={items} onToggle={() => {}} statusBar={bar} />,
@@ -162,10 +174,10 @@ describe("DockShell panel-to-zone drag", () => {
             drag={{
               label: "Info",
               targets: {
-                left: { left: 0, top: 0, width: 300, height: 600 },
+                "left-rail": { left: 0, top: 0, width: 300, height: 600 },
               },
             }}
-            hovered="left"
+            hovered="left-rail"
           />
         }
       />,
@@ -177,7 +189,7 @@ describe("DockShell panel-to-zone drag", () => {
     const row = container.querySelector("[data-workspace-row]")!;
     expect(row.nextElementSibling).toHaveAttribute("data-zone-drop");
     expect(
-      container.querySelector('[data-zone-drop-target="left"]'),
+      container.querySelector('[data-zone-drop-target="left-rail"]'),
     ).toHaveClass("ttyd-zone-drop__target--active");
 
     fireEvent.mouseDown(buttons[0], {

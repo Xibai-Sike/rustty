@@ -145,7 +145,6 @@ export interface UiKitDockStrings {
   restorePanel: string;
   renamePanel: string;
   /** The names a minimized docked zone's pill carries, one per zone. */
-  zoneLeft: string;
   zoneRight: string;
   zoneBottom: string;
   /** The zone resize handle's accessible name. */
@@ -163,8 +162,8 @@ export interface UiKitDockStrings {
   };
   /** The region name of the rail icon strip. */
   railLabel: string;
-  /** The rail context-menu zone moves. */
-  moveToLeftZone: string;
+  /** The rail context-menu moves. */
+  moveToLeftRail: string;
   moveToBottomZone: string;
   moveToRightZone: string;
   /** The host-tab context-menu move to the center. */
@@ -174,7 +173,7 @@ export interface UiKitDockStrings {
   /** The hover preview card's close action. */
   closePreview: string;
   /** The drop targets shown while a surface is dragged. */
-  dropTargetLeft: string;
+  dropTargetLeftRail: string;
   dropTargetBottom: string;
   dropTargetRight: string;
   dropTargetCenter: string;
@@ -373,7 +372,6 @@ export const DEFAULT_STRINGS: UiKitStrings = {
     maximizePanel: "Maximize panel",
     restorePanel: "Restore panel",
     renamePanel: "Rename panel",
-    zoneLeft: "Left",
     zoneRight: "Right",
     zoneBottom: "Bottom",
     resizePanel: "Resize panel",
@@ -386,13 +384,13 @@ export const DEFAULT_STRINGS: UiKitStrings = {
       danger: "Error",
     },
     railLabel: "Panel surfaces",
-    moveToLeftZone: "Move to left zone",
+    moveToLeftRail: "Move to left rail",
     moveToBottomZone: "Move to bottom zone",
     moveToRightZone: "Move to right zone",
     moveToCenter: "Move to center",
     moveToFloatZone: "Move to floating zone",
     closePreview: "Close preview",
-    dropTargetLeft: "Left zone",
+    dropTargetLeftRail: "Left rail",
     dropTargetBottom: "Bottom zone",
     dropTargetRight: "Right zone",
     dropTargetCenter: "Center",

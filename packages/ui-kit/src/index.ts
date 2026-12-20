@@ -166,6 +166,7 @@ export {
   type DockContextRailItemProps,
   type DockContextRailProps,
   type DockRailItemDescriptor,
+  type DockRailMoveDestination,
 } from "./surfaces/dock/dock-context-rail";
 export {
   DockFloatingBar,
@@ -271,6 +272,7 @@ export {
   type DockDropTarget,
   type DockDropTargetRect,
   type DockFloatDropTarget,
+  type DockRailDropTarget,
   type DockZone,
   type DockZoneFitSnapshot,
 } from "./surfaces/dock/types";

@@ -31,6 +31,8 @@
 
 ## 5. Frontend: the projects panel in the far-left session sidebar
 
+> Superseded by section 8: projects no longer register a left-rail panel of their own, and the rail no longer switches between sessions and projects. Tasks 5.3, 5.4 and 5.5 are replaced by 8.2–8.4; the rest of the section records what shipped.
+
 - [x] 5.1 Host a chosen left-rail panel in the shell's far-left column instead of the first registered one, and verify a shell test shows the left rail rendering the panel the model selects.
 - [x] 5.2 Persist the left rail's active panel id in the shell's sidebar persistence, falling back to the first registered panel when the id is stale or absent, and verify a unit test round-trips the id and covers the stale and absent cases.
 - [x] 5.3 Add the left rail's switcher — a tab strip in the sidebar's header row listing the registered left-rail panels — and verify a component test asserts that selecting one swaps the hosted content.
@@ -50,6 +52,23 @@
 ## 7. Integration check
 
 - [x] 7.1 Run the workspace file API, extension host and explorer flows against two registered projects in one session and verify the tree, the editor and the extension workspace all address the active project.
+
+## 8. Frontend: one workspace panel for projects and sessions
+
+- [x] 8.1 Report each session's owning project from `GET /api/sessions` — the project whose root contains the session's current working directory, the longest root when several contain it, the project it was created in when it has no working directory, none otherwise — and verify a route test covers all four outcomes.
+- [x] 8.2 Register one left-rail panel `workspace` that lists project groups and their sessions, replacing the `sessions` and `projects` registrations, and verify the default-registration tests assert `getLeftRailPanels()` holds exactly that panel.
+- [x] 8.3 Group the session rows under the project each session owns and list sessions that own no project in a trailing group, and verify a component test covers a grouped session, a trailing-group session and a project that owns no session.
+- [x] 8.4 Move add, rename, remove and choose into the project group headers, showing the server's reason for a refused registration, and verify the panel tests cover an accepted add, a refused add, a rename, a removal and a removal that moves its sessions to the trailing group.
+- [x] 8.5 Add a per-group new-session action that creates the session in that project with its working directory at the project's root, and verify a test asserts the request names the project and that the session appears under that group.
+- [x] 8.6 Render session and project row actions through a row that shows them — the kit's `HoverActionRow` suppresses its actions slot today — and verify a component test asserts a session's delete action is reachable.
+- [x] 8.7 Persist the collapsed state of project groups per device beside the project list, and verify a unit test round-trips it and ignores malformed storage.
+- [x] 8.8 Update the shell tests that name the two panels — `leftRailPanels.test.tsx`, `defaultPanelRegistrations.test.ts`, `defaultPanelPlacement.test.tsx`, `WorkspaceRestore.test.tsx`, `DockShell.test.tsx` — for the single panel, and verify `pnpm --filter ttyd-app test` passes.
+
+## 9. Frontend: the welcome overlay starts sessions in a project
+
+- [x] 9.1 Create the welcome overlay's session through the project-scoped path — naming the active project by default, letting the user choose another registered project, with the working directory at that project's root — and verify a component test asserts the request names the project for the default and for a chosen project, and that choosing one leaves the active project unchanged.
+- [x] 9.2 Replace the overlay's decorative terminal illustration and aura with the quiet layout — title, project choice, optional session name, one action — and verify a component test asserts no decorative art renders and that the offline pane still renders when the server is unavailable.
+- [x] 9.3 Cover the `terminal-workspace` welcome-overlay scenarios in the app's welcome tests and verify `pnpm --filter ttyd-app test -- welcome` passes.
 
 ## Workflow follow-up
 

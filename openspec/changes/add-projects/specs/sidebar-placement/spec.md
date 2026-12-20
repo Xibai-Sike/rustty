@@ -8,8 +8,8 @@ A sidebar panel MAY register as a left-rail sidebar panel, in which case it belo
 
 #### Scenario: Sessions register on the left
 
-- **WHEN** the sessions panel registers
-- **THEN** it appears on the left rail exactly as before this change
+- **WHEN** the shell registers its default left-rail panel
+- **THEN** the workspace panel, which lists projects and their sessions, appears on the left rail
 
 #### Scenario: A second panel registers on the left
 
@@ -32,8 +32,8 @@ The shell SHALL render a sessions bar on the left and the context rail on the ri
 
 #### Scenario: Both rails hold panels
 
-- **WHEN** the sessions panel and zone surfaces are registered
-- **THEN** the left rail hosts the sessions panel, the right context rail lists the registered surfaces, and the work area sits between the rails
+- **WHEN** the workspace panel and zone surfaces are registered
+- **THEN** the left rail hosts the workspace panel, the right context rail lists the registered surfaces, and the work area sits between the rails
 
 #### Scenario: The left rail switches between its panels
 
@@ -47,17 +47,17 @@ The shell SHALL render a sessions bar on the left and the context rail on the ri
 
 #### Scenario: Both outlets open at once
 
-- **WHEN** the sessions panel is active and a zone is open
+- **WHEN** the workspace panel is active and a zone is open
 - **THEN** the sessions outlet and the open zone render their contents simultaneously and the work area shrinks to fit between them
 
 ### Requirement: Default panel placement
 
-The shell's default registrations SHALL place the sessions and projects panels on the left rail and the info, file explorer, filename search, and git changes panels as surfaces defaulting to the right zone, with the info surface as the right zone's default surface.
+The shell's default registrations SHALL place a single workspace panel listing projects and sessions on the left rail, and the info, file explorer, filename search, and git changes panels as surfaces defaulting to the right zone, with the info surface as the right zone's default surface.
 
 #### Scenario: Fresh profile shows default layout
 
 - **WHEN** the app starts without any persisted sidebar or zone state
-- **THEN** the left rail offers sessions and projects, shows sessions, and the right zone opens with the info surface active
+- **THEN** the left rail offers the workspace panel and shows it, and the right zone opens with the info surface active
 
 ### Requirement: Narrow viewport hosts both sides
 

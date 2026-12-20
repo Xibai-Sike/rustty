@@ -9,9 +9,19 @@ import {
   resolveLeftPanel,
   resolveSidebarView,
   saveActivePanels,
+  saveLeftRailMembers,
 } from "../sidebarPersistence";
+import {
+  getLeftRailMembers,
+  hydrateLeftRailMembers,
+  resetLeftRailMembers,
+} from "../surface/leftRailMembership";
 import type { SidebarPanelDef } from "../surface/SidebarRegistry";
-import { visibleRightPanels } from "../surface/SidebarRegistry";
+import {
+  registerSidebarPanel,
+  resetSidebarRegistry,
+  visibleRightPanels,
+} from "../surface/SidebarRegistry";
 
 const makePanel = (id: string): SidebarPanelDef => ({
   id,
@@ -229,6 +239,69 @@ describe("sidebarPersistence", () => {
       get: () => original,
       configurable: true,
     });
+  });
+});
+
+describe("the panels parked on the left rail", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetSidebarRegistry();
+    resetLeftRailMembers();
+    registerSidebarPanel(makePanel("sessions"));
+    registerSidebarPanel(makePanel("git"));
+    registerSidebarPanel(makePanel("editor"));
+  });
+
+  test("round-trip through the same key", () => {
+    saveLeftRailMembers(["git"]);
+
+    expect(loadActivePanels().leftMembers).toEqual(["git"]);
+    expect(localStorage.length).toBe(1);
+  });
+
+  test("a shell-layout save preserves the parked panels", () => {
+    saveLeftRailMembers(["git"]);
+    saveActivePanels({ leftOpen: true, leftWidth: 300 });
+
+    const saved = loadActivePanels();
+    expect(saved.leftMembers).toEqual(["git"]);
+    expect(saved.leftOpen).toBe(true);
+    expect(saved.leftWidth).toBe(300);
+  });
+
+  test("a membership save preserves the shell layout's fields", () => {
+    saveActivePanels({ leftOpen: false, leftWidth: 280, leftPanel: "git" });
+    saveLeftRailMembers(["git"]);
+
+    const saved = loadActivePanels();
+    expect(saved.leftOpen).toBe(false);
+    expect(saved.leftWidth).toBe(280);
+    expect(saved.leftPanel).toBe("git");
+    expect(saved.leftMembers).toEqual(["git"]);
+  });
+
+  test("hydrating the loaded profile drops ids that no longer register", () => {
+    saveLeftRailMembers(["git", "ghost", "editor"]);
+
+    hydrateLeftRailMembers(loadActivePanels().leftMembers ?? []);
+
+    expect(getLeftRailMembers()).toEqual(["git"]);
+  });
+
+  test("malformed entries are dropped at read time", () => {
+    localStorage.setItem(
+      "ttyd-sidebar-active",
+      '{"leftMembers":["git",7,"","editor"]}',
+    );
+    expect(loadActivePanels().leftMembers).toBeUndefined();
+
+    localStorage.setItem("ttyd-sidebar-active", '{"leftMembers":"git"}');
+    expect(loadActivePanels().leftMembers).toBeUndefined();
+  });
+
+  test("a profile saved before parking reads as nothing parked", () => {
+    localStorage.setItem("ttyd-sidebar-active", '{"leftOpen":true}');
+    expect(loadActivePanels().leftMembers).toBeUndefined();
   });
 });
 

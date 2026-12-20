@@ -1,8 +1,7 @@
 import { useMemo } from "react";
 import { useStore } from "zustand";
-
-import type { ProjectEntry } from "./projectsPersistence";
 import type { ProjectsApi, ProjectsState } from "./ProjectsModel";
+import type { ProjectEntry } from "./projectsPersistence";
 import {
   DEFAULT_PROJECT_ID,
   getSharedProjectsModel,
@@ -36,13 +35,11 @@ export function useProjects(): ProjectsApi {
       renameProject: model.renameProject,
       removeProject: model.removeProject,
       chooseProject: model.chooseProject,
+      setGroupCollapsed: model.setGroupCollapsed,
     }),
     [model],
   );
-  return useMemo(
-    () => ({ ...state, ...actions }),
-    [state, actions],
-  );
+  return useMemo(() => ({ ...state, ...actions }), [state, actions]);
 }
 
 /**
@@ -56,13 +53,18 @@ export const projectsApi: ProjectsApi = {
   get activeId(): string | null {
     return getSharedProjectsModel().store.getState().activeId;
   },
+  get collapsedIds(): readonly string[] {
+    return getSharedProjectsModel().store.getState().collapsedIds;
+  },
   setProjects: (projects) => getSharedProjectsModel().setProjects(projects),
   addProject: (project) => getSharedProjectsModel().addProject(project),
-  renameProject: (id, alias) => getSharedProjectsModel().renameProject(id, alias),
+  renameProject: (id, alias) =>
+    getSharedProjectsModel().renameProject(id, alias),
   removeProject: (id) => getSharedProjectsModel().removeProject(id),
   chooseProject: (id) => getSharedProjectsModel().chooseProject(id),
+  setGroupCollapsed: (id, collapsed) =>
+    getSharedProjectsModel().setGroupCollapsed(id, collapsed),
 };
 
+export type { ProjectEntry, ProjectsApi, ProjectsState };
 export { DEFAULT_PROJECT_ID, projectOwningPath };
-export type { ProjectEntry };
-export type { ProjectsApi, ProjectsState };

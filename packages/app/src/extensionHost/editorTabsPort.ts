@@ -32,10 +32,9 @@ export interface EditorTabsPortOptions {
   readonly root: UriComponents;
 }
 
-/** The protocol's zero-based position of each host. */
+/** The protocol's zero-based position of each host (a host keeps its column). */
 const VIEW_COLUMNS: Readonly<Record<PaneHost, number>> = {
   center: 0,
-  left: 1,
   right: 2,
   bottom: 3,
   float: 4,

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Let a user organize several codebases as named projects, choose which one the workspace surfaces and the VS Code runtime act on, and keep the administrator's lever over where those projects may live.
+Let a user organize several codebases as named projects, choose which one the workspace surfaces and the VS Code runtime act on, see which sessions work in which project, and keep the administrator's lever over where those projects may live.
 
 ## ADDED Requirements
 
@@ -54,24 +54,62 @@ The server SHALL accept a client-registered project path only when the path name
 - **WHEN** the server runs without an explicitly configured permitted parent
 - **THEN** a client may register any existing directory and the server pins its canonical path as the project's root
 
-### Requirement: Projects panel
+### Requirement: Session's owning project
 
-The frontend SHALL register a projects panel in the shell's far-left session sidebar, as one of the left rail's panels beside the sessions panel, listing the registered projects with their alias and path. The panel SHALL let the user add a project by giving it an alias and a path, rename an alias, remove a project, and choose the active project.
+The server SHALL report, for every session it lists, the identifier of the project that owns it: the project whose root contains the session's current working directory, choosing the longest root when several contain it; the project the session was created in when it has reported no working directory; and no project when neither applies.
+
+#### Scenario: A session's project follows its working directory
+
+- **WHEN** a client lists the sessions and a session's working directory lies inside a registered project's root
+- **THEN** that session reports that project's identifier
+
+#### Scenario: The longest root owns the session
+
+- **WHEN** a session's working directory lies inside two registered project roots
+- **THEN** that session reports the identifier of the project whose root is longest
+
+#### Scenario: A session without a working directory
+
+- **WHEN** a session has reported no working directory and was created in a project
+- **THEN** that session reports the project it was created in
+
+#### Scenario: A session outside every project
+
+- **WHEN** a session's working directory lies outside every registered project root
+- **THEN** that session reports no project
+
+### Requirement: Workspace panel lists projects and their sessions
+
+The frontend SHALL register one left-rail sidebar panel that lists the registered projects and the terminal sessions together. Each project SHALL appear as a group header carrying its alias and path, and the sessions it owns SHALL be listed beneath it. A session that owns no project SHALL appear in a trailing group.
 
 #### Scenario: The panel is registered
 
 - **WHEN** the application shell initializes its sidebar panels
-- **THEN** a projects panel with a distinct icon and label is available among the left rail's panels, beside the sessions panel
+- **THEN** one left-rail panel listing projects and sessions is available, and no second panel registers projects
 
-#### Scenario: Projects are listed
+#### Scenario: Projects and their sessions are listed
 
-- **WHEN** a user opens the projects panel
-- **THEN** it lists each registered project with its alias and path, and marks the active one
+- **WHEN** a user opens the panel
+- **THEN** each registered project appears with its alias and path, the active project is marked, and every session appears under the project it owns
+
+#### Scenario: A session outside every project
+
+- **WHEN** a session owns no project
+- **THEN** it appears in the trailing group and offers the same actions as any other session row
+
+#### Scenario: A project without sessions
+
+- **WHEN** a project owns no session
+- **THEN** its group header appears with no session rows beneath it
+
+### Requirement: Project management in the panel
+
+The panel SHALL let the user add a project by giving it an alias and a path, rename an alias, remove a project, and choose the active project. It SHALL show the server's reason when a registration is refused and add no project.
 
 #### Scenario: A project is added
 
 - **WHEN** a user adds a project with an alias and a path the server accepts
-- **THEN** the project appears in the list and the server has registered it
+- **THEN** the project appears as a group in the panel and the server has registered it
 
 #### Scenario: A refused project is reported
 
@@ -81,12 +119,31 @@ The frontend SHALL register a projects panel in the shell's far-left session sid
 #### Scenario: A project is renamed
 
 - **WHEN** a user renames a project's alias
-- **THEN** the list shows the new alias for that project
+- **THEN** the group header shows the new alias for that project
 
 #### Scenario: A project is removed
 
 - **WHEN** a user removes a project
-- **THEN** it leaves the list and the server no longer holds it
+- **THEN** its group leaves the panel and the server no longer holds it
+
+#### Scenario: A removed project's sessions move to the trailing group
+
+- **WHEN** a user removes a project that owns sessions
+- **THEN** those sessions keep running and appear in the trailing group
+
+### Requirement: Starting a session in a project
+
+The panel SHALL let the user start a session inside a project. The server SHALL create that session in the named project with its working directory at that project's root, and SHALL record the project on the session.
+
+#### Scenario: A session starts in a project
+
+- **WHEN** a user starts a session from a project's group
+- **THEN** the session is created in that project with its working directory at the project's root and appears under that group
+
+#### Scenario: A refused start is reported
+
+- **WHEN** the server refuses the creation
+- **THEN** the panel shows the server's reason and no session is added
 
 ### Requirement: Active project selection
 
@@ -94,7 +151,7 @@ The client SHALL hold at most one active project at a time and SHALL persist the
 
 #### Scenario: Choosing a project
 
-- **WHEN** a user chooses a project in the projects panel
+- **WHEN** a user chooses a project's group in the panel
 - **THEN** that project becomes the active one and the panel marks it as active
 
 #### Scenario: The selection is restored

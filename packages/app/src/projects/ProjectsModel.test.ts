@@ -1,19 +1,23 @@
 import { describe, expect, test } from "vitest";
-
-import type { ProjectEntry } from "./projectsPersistence";
 import { ProjectsModel } from "./ProjectsModel";
+import type {
+  PersistedProjectsState,
+  ProjectEntry,
+} from "./projectsPersistence";
 
 /** A model over an in-memory profile, with the saved states recorded. */
 function makeModel(initial?: {
   projects: ProjectEntry[];
   activeId: string | null;
+  collapsed?: string[];
 }) {
-  const saved: Array<{
-    projects: ProjectEntry[];
-    activeId: string | null;
-  }> = [];
+  const saved: PersistedProjectsState[] = [];
   const model = new ProjectsModel({
-    load: () => initial ?? { projects: [], activeId: null },
+    load: () => ({
+      projects: initial?.projects ?? [],
+      activeId: initial?.activeId ?? null,
+      collapsed: initial?.collapsed ?? [],
+    }),
     save: (state) => saved.push(state),
   });
   return { model, saved };
@@ -30,10 +34,12 @@ describe("ProjectsModel", () => {
     const { model } = makeModel({
       projects: [entry("p-1", "One")],
       activeId: "p-1",
+      collapsed: ["p-1"],
     });
     const state = model.store.getState();
     expect(state.projects).toEqual([entry("p-1", "One")]);
     expect(state.activeId).toBe("p-1");
+    expect(state.collapsedIds).toEqual(["p-1"]);
   });
 
   test("addProject appends the project and keeps the active one", () => {
@@ -50,6 +56,7 @@ describe("ProjectsModel", () => {
     expect(saved.at(-1)).toEqual({
       projects: [entry("p-1", "One"), entry("p-2", "Two")],
       activeId: "p-1",
+      collapsed: [],
     });
   });
 
@@ -111,6 +118,19 @@ describe("ProjectsModel", () => {
     expect(model.store.getState().activeId).toBe("p-2");
   });
 
+  test("removeProject forgets the removed project's collapsed group", () => {
+    const { model, saved } = makeModel({
+      projects: [entry("p-1"), entry("p-2")],
+      activeId: "p-1",
+      collapsed: ["p-1", "p-2"],
+    });
+
+    model.removeProject("p-1");
+
+    expect(model.store.getState().collapsedIds).toEqual(["p-2"]);
+    expect(saved.at(-1)?.collapsed).toEqual(["p-2"]);
+  });
+
   test("chooseProject makes the chosen project active", () => {
     const { model, saved } = makeModel({
       projects: [entry("p-1"), entry("p-2")],
@@ -156,6 +176,57 @@ describe("ProjectsModel", () => {
     });
     model.setProjects([entry("p-1"), entry("p-2")]);
     expect(model.store.getState().activeId).toBe("p-1");
+  });
+
+  test("setProjects forgets a collapsed group whose project left", () => {
+    const { model } = makeModel({
+      projects: [entry("p-1"), entry("p-2")],
+      activeId: "p-1",
+      collapsed: ["p-1", "p-2"],
+    });
+
+    model.setProjects([entry("p-1")]);
+
+    expect(model.store.getState().collapsedIds).toEqual(["p-1"]);
+  });
+
+  test("setGroupCollapsed collapses a group and persists it", () => {
+    const { model, saved } = makeModel({
+      projects: [entry("p-1"), entry("p-2")],
+      activeId: "p-1",
+    });
+
+    model.setGroupCollapsed("p-2", true);
+
+    expect(model.store.getState().collapsedIds).toEqual(["p-2"]);
+    expect(saved.at(-1)?.collapsed).toEqual(["p-2"]);
+  });
+
+  test("setGroupCollapsed expands a collapsed group", () => {
+    const { model, saved } = makeModel({
+      projects: [entry("p-1")],
+      activeId: "p-1",
+      collapsed: ["p-1"],
+    });
+
+    model.setGroupCollapsed("p-1", false);
+
+    expect(model.store.getState().collapsedIds).toEqual([]);
+    expect(saved.at(-1)?.collapsed).toEqual([]);
+  });
+
+  test("setGroupCollapsed writes nothing when nothing changes", () => {
+    const { model, saved } = makeModel({
+      projects: [entry("p-1"), entry("p-2")],
+      activeId: "p-1",
+      collapsed: ["p-1"],
+    });
+
+    model.setGroupCollapsed("p-1", true);
+    model.setGroupCollapsed("p-2", false);
+
+    expect(saved).toEqual([]);
+    expect(model.store.getState().collapsedIds).toEqual(["p-1"]);
   });
 
   test("the store notifies its subscribers when the state changes", () => {

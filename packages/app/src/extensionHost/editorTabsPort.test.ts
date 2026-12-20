@@ -55,13 +55,13 @@ beforeEach(() => {
 describe("editor tabs port", () => {
   it("reports every host that holds tabs as a group", () => {
     openSurface("editor", "notes.txt");
-    openSurface("terminal", "session-1", { home: "left" });
+    openSurface("terminal", "session-1", { home: "right" });
 
     const groups = port.state();
 
-    expect(groups.map((group) => group.id)).toEqual(["left", "center"]);
+    expect(groups.map((group) => group.id)).toEqual(["right", "center"]);
     expect(groups.map((group) => group.isActive)).toEqual([true, false]);
-    expect(groups.map((group) => group.viewColumn)).toEqual([1, 0]);
+    expect(groups.map((group) => group.viewColumn)).toEqual([2, 0]);
   });
 
   it("reports an editor tab as the document it shows", () => {
@@ -135,10 +135,10 @@ describe("editor tabs port", () => {
 
   it("closes every tab of the groups a call names", () => {
     openSurface("editor", "a.txt");
-    openSurface("terminal", "session-1", { home: "left" });
+    openSurface("terminal", "session-1", { home: "right" });
 
-    expect(port.closeGroups(["left"])).toBe(true);
-    expect(getSurfaceZonesState().tabs.left).toEqual([]);
+    expect(port.closeGroups(["right"])).toBe(true);
+    expect(getSurfaceZonesState().tabs.right).toEqual([]);
     expect(getSurfaceZonesState().tabs.center).toHaveLength(1);
   });
 

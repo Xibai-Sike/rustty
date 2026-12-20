@@ -55,7 +55,7 @@ pub async fn list_sessions(
     let page_size = q.page_size.unwrap_or(20).max(1);
     let page_number = q.page_number.unwrap_or(1).max(1);
 
-    let mut all = sessions.list_info();
+    let mut all = sessions.list_info_with_projects().await;
     if let Some(ref filter) = q.name {
         all.retain(|s| matches_name_filter(&s.name, filter));
     }
@@ -556,6 +556,156 @@ mod tests {
             assert_eq!(body["error"], "file_editing_unavailable");
             assert!(!fixture.sessions.exists("cwd-off"));
             cleanup(fixture).await;
+        }
+    }
+
+    /// Route-level coverage for `GET /api/sessions`: every listed session
+    /// carries the project that owns it — the deepest root containing its
+    /// working directory, the project it was created in when it has
+    /// reported none, and `null` when neither applies.
+    mod list_sessions_route {
+        use crate::agent::AgentManager;
+        use crate::config::{Config, EngineRegistry};
+        use crate::projects::ProjectRegistry;
+        use crate::session::SessionManager;
+        use crate::AppState;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use axum::Router;
+        use serde_json::{json, Value};
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use tower::util::ServiceExt;
+
+        struct Fixture {
+            app: Router,
+            root: PathBuf,
+            outside: PathBuf,
+            inner_id: String,
+        }
+
+        async fn fixture() -> Fixture {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("ttyx-list-sessions-{}-{stamp}", std::process::id()));
+            let _ = tokio::fs::remove_dir_all(&root).await;
+            tokio::fs::create_dir_all(root.join("notes")).await.unwrap();
+            tokio::fs::create_dir_all(root.join("inner/deep"))
+                .await
+                .unwrap();
+            // The registry pins canonical roots, so compare canonical paths.
+            let root = tokio::fs::canonicalize(&root).await.unwrap();
+            let outside = std::env::temp_dir().join(format!(
+                "ttyx-list-sessions-outside-{}-{stamp}",
+                std::process::id()
+            ));
+            let _ = tokio::fs::remove_dir_all(&outside).await;
+            tokio::fs::create_dir_all(&outside).await.unwrap();
+            let outside = tokio::fs::canonicalize(&outside).await.unwrap();
+
+            let registry = Arc::new(
+                ProjectRegistry::new(&root, Path::new("/"), 1024 * 1024, 1024 * 1024)
+                    .await
+                    .unwrap(),
+            );
+            let inner = registry.register(&root.join("inner")).await.unwrap();
+
+            let mut config = Config::test_default();
+            config.file_root = Some(root.clone());
+            let sessions = SessionManager::new(1000, None, Some(registry.clone()));
+            let state = AppState {
+                snapshot_dir: root.join("snapshots"),
+                config: Arc::new(config.clone()),
+                captures: Arc::new(crate::snapshot::capture::state::CaptureManager::new(
+                    sessions.clone(),
+                )),
+                sessions: sessions.clone(),
+                hostname: "test".to_string(),
+                projects: Some(registry),
+                theme_catalog: None,
+                agents: Arc::new(AgentManager::new(
+                    EngineRegistry::from_config_value(&json!({})).unwrap(),
+                    root.join("logs"),
+                )),
+                lsp: Arc::new(crate::lsp::LspRegistry::default()),
+                vscode: Arc::new(crate::vscode::Manager::new(&Config::test_default())),
+                watch_registry: Arc::new(crate::WatchRegistry::new()),
+            };
+
+            // Sessions are created without a spawn cwd — which also skips
+            // the Git probe the enricher schedules — and their working
+            // directory is then set directly, the way an OSC 7 report does.
+            let set_cwd = |name: &str, cwd: &Path| {
+                sessions.with(name, |session| {
+                    session.session_metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+                });
+            };
+
+            // A working directory inside the default project only.
+            sessions.create_with_argv_cwd_and_project("in-default", 80, 24, None, None, None);
+            set_cwd("in-default", &root.join("notes"));
+            // A working directory inside both roots: the deepest one owns it.
+            sessions.create_with_argv_cwd_and_project("in-inner", 80, 24, None, None, None);
+            set_cwd("in-inner", &root.join("inner/deep"));
+            // No working directory, created in the second project.
+            sessions.create_with_argv_cwd_and_project(
+                "no-cwd",
+                80,
+                24,
+                None,
+                None,
+                Some(inner.id.clone()),
+            );
+            // A working directory outside every registered project.
+            sessions.create_with_argv_cwd_and_project("outside", 80, 24, None, None, None);
+            set_cwd("outside", &outside);
+
+            Fixture {
+                app: crate::app_router(Arc::new(config), state),
+                root,
+                outside,
+                inner_id: inner.id.clone(),
+            }
+        }
+
+        async fn list(app: &Router) -> Vec<Value> {
+            let request = Request::builder()
+                .method("GET")
+                .uri("/api/sessions?pageSize=100&pageNumber=1")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            body["sessions"].as_array().unwrap().clone()
+        }
+
+        fn project_of(sessions: &[Value], name: &str) -> Value {
+            sessions
+                .iter()
+                .find(|session| session["name"] == name)
+                .unwrap_or_else(|| panic!("no session named {name}"))["project"]
+                .clone()
+        }
+
+        #[tokio::test]
+        async fn every_listed_session_reports_the_project_that_owns_it() {
+            let fixture = fixture().await;
+            let sessions = list(&fixture.app).await;
+
+            assert_eq!(project_of(&sessions, "in-default"), json!("default"));
+            assert_eq!(project_of(&sessions, "in-inner"), json!(fixture.inner_id));
+            assert_eq!(project_of(&sessions, "no-cwd"), json!(fixture.inner_id));
+            assert_eq!(project_of(&sessions, "outside"), Value::Null);
+
+            let _ = tokio::fs::remove_dir_all(&fixture.root).await;
+            let _ = tokio::fs::remove_dir_all(&fixture.outside).await;
         }
     }
 

@@ -102,7 +102,8 @@ docker run --rm -p 7681:7681 -v "$PWD:/workspace" sikexibai/rustty:0.0.5
 | `-S`、`-C`、`-K` | 启用 TLS 并指定证书/密钥文件。 |
 | `-D, --static-dir <DIR>` | 从 `DIR` 提供静态前端构建。 |
 | `-I, --index <FILE>` | 自定义应用壳的 `index.html`。 |
-| `--file-root <DIR>` | 启用以 `DIR` 为根的工作区文件 API。 |
+| `--file-root <DIR>` | 启用以 `DIR` 为根的工作区文件 API。它同时是默认项目：客户端未指定项目时所使用的工作区。 |
+| `--projects-parent <DIR>` | 客户端注册项目根目录时允许的范围（默认 `/`）。可将其收窄，以限制客户端可添加的项目。 |
 | `--snapshot-dir <DIR>` | 会话 HTML 快照的存放位置。 |
 | `--engines-config <FILE>` | 提供 agent 运行引擎注册表的 JSON 文件。 |
 | `--lsp-config <FILE>` | 提供语言服务器预设注册表的 JSON 文件。 |

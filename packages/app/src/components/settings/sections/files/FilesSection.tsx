@@ -17,7 +17,6 @@ import {
 const AREA_LABELS: Record<OpenArea, string> = {
   center: "Center",
   right: "Right zone",
-  left: "Left zone",
   bottom: "Bottom zone",
   float: "Floating zone",
 };

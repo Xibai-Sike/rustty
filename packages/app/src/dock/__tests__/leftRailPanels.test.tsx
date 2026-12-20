@@ -4,15 +4,27 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { __resetHotkeysForTests } from "../../hotkeys/store";
 import { DockShell } from "../components/shell/DockShell";
 import { resetPaneContentForTests } from "../components/surface/SurfacePanes";
+import { parkSurfaceOnLeftRail } from "../controller/LeftRailController";
 import { resetRailPeekForTests } from "../controller/RailPeekController";
-import { resetSurfaceZonesStoreForTests } from "../controller/SurfaceZonesController";
+import {
+  getSurfaceZonesState,
+  isZoneOpen,
+  resetSurfaceZonesStoreForTests,
+  zoneOfSurface,
+} from "../controller/SurfaceZonesController";
 import { activateSidebarPanel } from "../sidebarActions";
+import { loadActivePanels } from "../sidebarPersistence";
+import {
+  hydrateLeftRailMembers,
+  parkOnLeftRail,
+} from "../surface/leftRailMembership";
 import {
   registerSidebarPanel,
   resetSidebarRegistry,
@@ -53,9 +65,10 @@ function stubBrowserApis() {
   vi.stubGlobal("ResizeObserver", ResizeObserverStub);
 }
 
+/** The shell's default left rail: the workspace panel alone. A second tab
+ * only appears when a panel is parked on the rail. */
 function registerLeftRail() {
-  registerSidebarPanel(makePanel("sessions", "left"));
-  registerSidebarPanel(makePanel("projects", "left"));
+  registerSidebarPanel(makePanel("workspace", "left"));
   registerSidebarPanel(makePanel("info", "right"));
 }
 
@@ -83,7 +96,7 @@ afterEach(() => {
 });
 
 describe("the left rail's active panel", () => {
-  test("hosts the panel the profile selected", () => {
+  test("a profile that named the retired projects panel lands on the workspace panel", () => {
     localStorage.setItem(
       "ttyd-sidebar-active",
       JSON.stringify({ leftOpen: true, leftPanel: "projects" }),
@@ -92,8 +105,8 @@ describe("the left rail's active panel", () => {
 
     const { getByTestId, queryByTestId } = render(<DockShell />);
 
-    expect(getByTestId("panel-projects")).toBeTruthy();
-    expect(queryByTestId("panel-sessions")).toBeNull();
+    expect(getByTestId("panel-workspace")).toBeTruthy();
+    expect(queryByTestId("panel-projects")).toBeNull();
   });
 
   test("falls back to the first registered panel for a stale id", () => {
@@ -103,49 +116,52 @@ describe("the left rail's active panel", () => {
     );
     registerLeftRail();
 
-    const { getByTestId, queryByTestId } = render(<DockShell />);
+    const { getByTestId } = render(<DockShell />);
 
-    expect(getByTestId("panel-sessions")).toBeTruthy();
-    expect(queryByTestId("panel-projects")).toBeNull();
+    expect(getByTestId("panel-workspace")).toBeTruthy();
   });
 
   test("falls back to the first registered panel when the id is absent", () => {
     registerLeftRail();
 
-    const { getByTestId, queryByTestId } = render(<DockShell />);
+    const { getByTestId } = render(<DockShell />);
 
-    expect(getByTestId("panel-sessions")).toBeTruthy();
-    expect(queryByTestId("panel-projects")).toBeNull();
+    expect(getByTestId("panel-workspace")).toBeTruthy();
   });
 
   test("a left panel request switches the hosted panel", () => {
     registerLeftRail();
     const { getByTestId, queryByTestId } = render(<DockShell />);
 
-    act(() => activateSidebarPanel("left", "projects"));
+    // The parked panel leaves the zone layout, so the rail is its only host.
+    act(() => {
+      expect(parkSurfaceOnLeftRail("info")).toBe(true);
+    });
+    act(() => activateSidebarPanel("left", "workspace"));
 
-    expect(getByTestId("panel-projects")).toBeTruthy();
-    expect(queryByTestId("panel-sessions")).toBeNull();
+    expect(getByTestId("panel-workspace")).toBeTruthy();
+    expect(queryByTestId("panel-info")).toBeNull();
   });
 });
 
 describe("the left rail's switcher", () => {
-  test("lists the registered left-rail panels and swaps the hosted content", () => {
+  test("lists the rail's panels and swaps the hosted content", () => {
     registerLeftRail();
     const { getByTestId, queryByTestId } = render(<DockShell />);
+    act(() => {
+      expect(parkSurfaceOnLeftRail("info")).toBe(true);
+    });
 
     const tabs = screen.getAllByRole("tab");
-    expect(tabs.map((tab) => tab.textContent)).toEqual([
-      "sessions",
-      "projects",
-    ]);
-    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["workspace", "info"]);
+    // Parking opens the rail on the panel it parked.
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
 
-    fireEvent.click(tabs[1]);
+    fireEvent.click(tabs[0]);
 
-    expect(getByTestId("panel-projects")).toBeTruthy();
-    expect(queryByTestId("panel-sessions")).toBeNull();
-    expect(screen.getAllByRole("tab")[1].getAttribute("aria-selected")).toBe(
+    expect(getByTestId("panel-workspace")).toBeTruthy();
+    expect(queryByTestId("panel-info")).toBeNull();
+    expect(screen.getAllByRole("tab")[0].getAttribute("aria-selected")).toBe(
       "true",
     );
   });
@@ -153,16 +169,94 @@ describe("the left rail's switcher", () => {
   test("the choice persists across a reload", () => {
     registerLeftRail();
     const first = render(<DockShell />);
-    fireEvent.click(screen.getAllByRole("tab")[1]);
+    act(() => {
+      expect(parkSurfaceOnLeftRail("info")).toBe(true);
+    });
     first.unmount();
 
     resetSidebarRegistry();
     registerLeftRail();
+    // The boot path hydrates the parked panels before the shell renders.
+    hydrateLeftRailMembers(loadActivePanels().leftMembers ?? []);
     const second = render(<DockShell />);
 
-    expect(second.getByTestId("panel-projects")).toBeTruthy();
+    const tabs = second.getAllByRole("tab");
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["workspace", "info"]);
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
     const stored = localStorage.getItem("ttyd-sidebar-active");
-    expect(JSON.parse(stored ?? "{}")).toMatchObject({ leftPanel: "projects" });
+    expect(JSON.parse(stored ?? "{}")).toMatchObject({ leftPanel: "info" });
+  });
+});
+
+describe("parking a panel on the rail", () => {
+  test("re-renders the shell with the parked panel on the left rail", () => {
+    registerLeftRail();
+
+    render(<DockShell />);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "workspace",
+    ]);
+
+    act(() => {
+      expect(parkOnLeftRail("info")).toBe(true);
+    });
+
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "workspace",
+      "info",
+    ]);
+  });
+});
+
+describe("the left rail's move-back affordance", () => {
+  const openMenu = async (): Promise<HTMLElement> =>
+    waitFor(() => {
+      const el = document.querySelector('[data-slot="dropdown-menu-content"]');
+      if (!el) throw new Error("context menu not open");
+      return el as HTMLElement;
+    });
+
+  const menuItems = (menu: HTMLElement): HTMLElement[] => [
+    ...menu.querySelectorAll<HTMLElement>(
+      "div[role^='menuitem'], [role='menuitem'], button",
+    ),
+  ];
+
+  test("a parked panel's tab offers both zones and returns it to one", async () => {
+    registerLeftRail();
+    render(<DockShell />);
+    act(() => {
+      expect(parkOnLeftRail("info")).toBe(true);
+    });
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "info" }));
+    const menu = await openMenu();
+    expect(menuItems(menu).map((el) => el.textContent)).toEqual([
+      "Move to right zone",
+      "Move to bottom zone",
+    ]);
+
+    fireEvent.click(menuItems(menu)[1] as HTMLElement);
+
+    // The panel leaves the rail and the bottom zone opens on it.
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "info" })).toBeNull(),
+    );
+    expect(zoneOfSurface(getSurfaceZonesState(), "info")).toBe("bottom");
+    expect(isZoneOpen(getSurfaceZonesState(), "bottom")).toBe(true);
+    // The rail shows another panel.
+    expect(screen.getByTestId("panel-workspace")).toBeTruthy();
+  });
+
+  test("a registered left-rail panel offers no move", () => {
+    registerLeftRail();
+    render(<DockShell />);
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "workspace" }));
+
+    expect(
+      document.querySelector('[data-slot="dropdown-menu-content"]'),
+    ).toBeNull();
   });
 });
 
@@ -179,14 +273,14 @@ describe("the narrow-viewport overlay", () => {
       value: 500,
     });
 
-    const { container, getByTestId, queryByTestId } = render(<DockShell />);
+    const { container, getByTestId } = render(<DockShell />);
 
     fireEvent.click(container.querySelector(".ttyd-hamburger") as HTMLElement);
 
     expect(
       container.querySelector(".ttyd-sidebar-overlay--left"),
     ).not.toBeNull();
-    expect(getByTestId("panel-projects")).toBeTruthy();
-    expect(queryByTestId("panel-sessions")).toBeNull();
+    // The retired projects id falls back to the workspace panel here too.
+    expect(getByTestId("panel-workspace")).toBeTruthy();
   });
 });

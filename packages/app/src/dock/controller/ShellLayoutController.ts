@@ -1,5 +1,12 @@
 import { useDockShellKeyboard, useDockSidebarPeek } from "@ttyx/ui-kit";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useStore } from "zustand";
 import { getEffectiveChords, isRecording } from "../../hotkeys/store";
 import type { HotkeyActionId } from "../../hotkeys/types";
@@ -11,6 +18,10 @@ import {
   resolveLeftPanel,
   saveActivePanels,
 } from "../sidebarPersistence";
+import {
+  getLeftRailMembers,
+  subscribeLeftRailMembers,
+} from "../surface/leftRailMembership";
 import {
   getLeftRailPanels,
   getPanelById,
@@ -33,7 +44,6 @@ import {
   hasZonedTab,
   hostTabs,
   isZoneExpanded,
-  isZoneOpen,
   litSurfaces,
   type PaneHost,
   type SurfaceZone,
@@ -83,8 +93,15 @@ function useShellLayoutResult() {
   const snapshot = useStore(model.store);
 
   // --- Session sidebar (left column): open at its width, or collapsed ---
-  const leftPanels = useMemo(() => getLeftRailPanels(), []);
-  const rightPanels = useMemo(() => getSurfacePanels(), []);
+  // The registry is static per boot, but which panels it yields for each rail
+  // depends on the left-rail membership — subscribing it here re-renders the
+  // shell when a panel is parked or returned.
+  const leftMembers = useSyncExternalStore(
+    subscribeLeftRailMembers,
+    getLeftRailMembers,
+  );
+  const leftPanels = useMemo(() => getLeftRailPanels(), [leftMembers]);
+  const rightPanels = useMemo(() => getSurfacePanels(), [leftMembers]);
 
   const setSidebarOpen = useCallback(
     (open: boolean) => {
@@ -115,10 +132,8 @@ function useShellLayoutResult() {
   );
   const zones = useSurfaceZones(
     useShallow((state) => ({
-      leftOpen: isZoneOpen(state, "left"),
       rightExpanded: isZoneExpanded(state, "right"),
       bottomExpanded: isZoneExpanded(state, "bottom"),
-      activeLeft: activeSurfaceOfZone(state, "left"),
       activeRight: activeSurfaceOfZone(state, "right"),
       activeBottom: activeSurfaceOfZone(state, "bottom"),
       centerHasTab: centerActiveInstance(state) !== null,
@@ -129,11 +144,7 @@ function useShellLayoutResult() {
   );
   // The projection's active-surface field for one zone.
   const activeOfZone = (zone: SurfaceZone): string | null =>
-    zone === "left"
-      ? zones.activeLeft
-      : zone === "right"
-        ? zones.activeRight
-        : zones.activeBottom;
+    zone === "right" ? zones.activeRight : zones.activeBottom;
 
   // --- Right rail composition: user order + hidden set (same storage key) ---
   // One visibility/order filter shared by the rail render and the digit
@@ -439,22 +450,17 @@ function useShellLayoutResult() {
 
   // The cluster is pinned to the shell's start-top corner (design D2). While
   // the sidebar is open the corner is the sidebar's own reserved strip; once
-  // it closes, the row that reaches that corner — the terminal strip, the left
-  // zone's header, or a zone expanded over the whole row — reserves the
-  // cluster's footprint instead, so the buttons never sit over interactive
-  // content. `strip`, `zone` and `overlay` are the three sides of that rule;
-  // see the kit's dock sheet. `zone` covers the left zone however it is sized, since
-  // that zone holds the start edge — and a left-zone hover preview holds it
-  // too, floating where the zone would dock; `overlay` covers a right or
-  // bottom zone only while it is expanded, because docked it starts further
-  // along the row.
+  // it closes, the row that reaches that corner — the terminal strip or a
+  // zone expanded over the whole row — reserves the cluster's footprint
+  // instead, so the buttons never sit over interactive content. `strip` and
+  // `overlay` are the two sides of that rule; see the kit's dock sheet.
+  // `overlay` covers a right or bottom zone only while it is expanded,
+  // because docked it starts further along the row.
   const clusterReserve = snapshot.sidebarOpen
     ? null
-    : zones.leftOpen || railPeek.peek?.zone === "left"
-      ? "zone"
-      : zones.rightExpanded || zones.bottomExpanded
-        ? "overlay"
-        : "strip";
+    : zones.rightExpanded || zones.bottomExpanded
+      ? "overlay"
+      : "strip";
 
   // Whether the workspace center shows a tab (the view renders the welcome
   // overlay while it does not).
